@@ -14,6 +14,7 @@ import app.pwhs.blockads.R
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.dao.DnsLogDao
 import app.pwhs.blockads.utils.startOfDayMillis
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -44,13 +45,17 @@ class DailySummaryWorker(
                 showDailySummaryNotification(blockedToday)
             }
 
-            // Prune stale logs older than 14 days to keep Room DB fast and lightweight
+            // Prune stale logs based on user retention setting (fallback to 14 days)
             try {
-                val cutoff = System.currentTimeMillis() - (14L * 24 * 60 * 60 * 1000)
+                val configuredDays = appPreferences.logRetentionDays.first()
+                val retentionDays = if (configuredDays > 0) configuredDays else 14
+                val cutoff = System.currentTimeMillis() - (retentionDays.toLong() * LogCleanupWorker.MILLIS_PER_DAY)
                 val pruned = dnsLogDao.deleteLogsOlderThan(cutoff)
                 if (pruned > 0) {
-                    Timber.d("Daily maintenance: pruned $pruned stale DNS logs older than 14 days")
+                    Timber.d("Daily maintenance: pruned $pruned stale DNS logs older than $retentionDays days")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.w(e, "Failed to prune stale logs")
             }
@@ -59,6 +64,8 @@ class DailySummaryWorker(
             DailySummaryScheduler.scheduleDailySummary(applicationContext)
 
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Timber.e(e, "Daily summary worker failed")
             Result.retry()
@@ -94,7 +101,7 @@ class DailySummaryWorker(
             .setContentText(
                 applicationContext.getString(R.string.daily_summary_text, blockedCount)
             )
-            .setSmallIcon(R.drawable.ic_shield_on)
+            .setSmallIcon(R.drawable.ic_notif_shield_active)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)

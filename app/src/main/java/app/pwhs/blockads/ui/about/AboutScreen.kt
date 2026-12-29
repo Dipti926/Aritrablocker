@@ -22,11 +22,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,6 +42,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import app.pwhs.blockads.ui.component.BlockAdsAppIcon
+import app.pwhs.blockads.ui.component.rememberActiveAppIcon
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -123,11 +127,10 @@ fun AboutScreen(
                         .background(DarkBackground),
                     contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = painterResource(R.drawable.ic_launcher_foreground),
-                        contentDescription = null,
-                        modifier = Modifier.size(44.dp),
-                        colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.primary)
+                    BlockAdsAppIcon(
+                        variant = rememberActiveAppIcon(),
+                        cornerRadius = 18.dp,
+                        modifier = Modifier.size(72.dp),
                     )
                 }
             }
@@ -195,51 +198,73 @@ fun AboutScreen(
             // Links in a single Grouped Card
             SettingsCard(modifier = Modifier.fillMaxWidth()) {
                 Column {
-                    val linkItems = listOf(
-                        LinkConfig(
-                            icon = Icons.Filled.Code,
-                            tint = Color(0xFF2563EB),
-                            title = stringResource(R.string.about_github),
-                            onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/pass-with-high-score/blockads-android".toUri()))
-                            }
-                        ),
-                        LinkConfig(
-                            icon = Icons.Filled.Language,
-                            tint = Color(0xFF059669),
-                            title = stringResource(R.string.about_website),
-                            onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, "https://blockads.pwhs.app/".toUri()))
-                            }
-                        ),
-                        LinkConfig(
-                            icon = Icons.Filled.PrivacyTip,
-                            tint = Color(0xFF7C3AED),
-                            title = stringResource(R.string.about_privacy_policy),
-                            onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, "https://blockads.pwhs.app/privacy".toUri()))
-                            }
-                        ),
-                        LinkConfig(
-                            icon = Icons.Filled.Email,
-                            tint = Color(0xFFEA580C),
-                            title = stringResource(R.string.about_contact),
-                            onClick = {
-                                val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                    data = "mailto:support@pwhs.app".toUri()
+                    val linkItems = buildList {
+                        if (app.pwhs.blockads.BuildConfig.IS_STORE) {
+                            add(
+                                LinkConfig(
+                                    icon = Icons.Filled.Star,
+                                    tint = Color(0xFFEAB308),
+                                    title = stringResource(R.string.about_rate_app),
+                                    onClick = {
+                                        app.pwhs.blockads.utils.SupportIntentHelper.openPlayStore(context)
+                                    }
+                                )
+                            )
+                        }
+                        add(
+                            LinkConfig(
+                                icon = Icons.Filled.Code,
+                                tint = Color(0xFF2563EB),
+                                title = stringResource(R.string.about_github),
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/pass-with-high-score/blockads-android".toUri()))
                                 }
-                                context.startActivity(intent)
-                            }
-                        ),
-                        LinkConfig(
-                            icon = Icons.Filled.Gavel,
-                            tint = Color(0xFF64748B),
-                            title = stringResource(R.string.about_licenses),
-                            onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/pass-with-high-score/blockads-android?tab=GPL-3.0-1-ov-file".toUri()))
-                            }
-                        ),
-                    )
+                            )
+                        )
+                        add(
+                            LinkConfig(
+                                icon = Icons.Filled.Language,
+                                tint = Color(0xFF059669),
+                                title = stringResource(R.string.about_website),
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, "https://blockads.pwhs.app/".toUri()))
+                                }
+                            )
+                        )
+                        add(
+                            LinkConfig(
+                                icon = Icons.Filled.PrivacyTip,
+                                tint = Color(0xFF7C3AED),
+                                title = stringResource(R.string.about_privacy_policy),
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, "https://blockads.pwhs.app/privacy".toUri()))
+                                }
+                            )
+                        )
+                        add(
+                            LinkConfig(
+                                icon = Icons.Filled.Email,
+                                tint = Color(0xFFEA580C),
+                                title = stringResource(R.string.about_contact),
+                                onClick = {
+                                    val intent = Intent(Intent.ACTION_SENDTO).apply {
+                                        data = "mailto:support@pwhs.app".toUri()
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            )
+                        )
+                        add(
+                            LinkConfig(
+                                icon = Icons.Filled.Gavel,
+                                tint = Color(0xFF64748B),
+                                title = stringResource(R.string.about_licenses),
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/pass-with-high-score/blockads-android?tab=GPL-3.0-1-ov-file".toUri()))
+                                }
+                            )
+                        )
+                    }
 
                     linkItems.forEachIndexed { index, item ->
                         Row(
@@ -275,6 +300,46 @@ fun AboutScreen(
                             )
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Sentry open-source sponsorship card
+            SettingsCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, "https://sentry.io/".toUri()))
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingIconBadge(
+                        icon = Icons.Filled.BugReport,
+                        tint = Color(0xFF6C5FC7)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.about_sponsored_by_sentry),
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.about_sponsored_by_sentry_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
 

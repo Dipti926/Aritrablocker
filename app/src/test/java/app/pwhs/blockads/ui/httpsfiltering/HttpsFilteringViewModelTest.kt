@@ -112,7 +112,6 @@ class HttpsFilteringViewModelTest {
         assertTrue(vm.browsers.value.all { it.isSelected })
     }
 
-    @Ignore("deselecting every browser saves an empty set, which reloads as 'no choice' and brings the presets back")
     @Test
     fun `deselecting every browser survives a reload`() {
         val f = HttpsTestFixtures()
@@ -128,26 +127,55 @@ class HttpsFilteringViewModelTest {
     }
 
     @Test
-    fun `enabling from WireGuard switches routing to direct and starts the MITM stack`() {
+    fun `enabling from WireGuard emits ProxyVpnActiveConflict without starting proxy`() {
         val f = HttpsTestFixtures(routingMode = AppPreferences.ROUTING_MODE_WIREGUARD)
         f.installBrowser("com.android.chrome", "Chrome", 10_100)
         f.installBrowser("org.mozilla.firefox", "Firefox", 10_300)
-        every { f.engine.startStackMitm(any()) } returns TEST_PEM
         val vm = HttpsFilteringViewModel(f.app)
         vm.awaitLoaded()
         val events = vm.recordEvents()
 
         vm.toggleEnabled(true)
-        awaitTrue(message = "ProxyStarted") { HttpsFilteringEvent.ProxyStarted in events }
+        awaitTrue(message = "ProxyVpnActiveConflict") { HttpsFilteringEvent.ProxyVpnActiveConflict in events }
 
-        assertEquals(HttpsFilteringEvent.WireGuardDisabledForHttps, events.first())
+        coVerify(exactly = 0) { f.prefs.setHttpsFilteringEnabled(true) }
+        coVerify(exactly = 0) { f.prefs.setRoutingMode(any()) }
+        verify(exactly = 0) { f.engine.startStackMitm(any()) }
+        assertFalse(vm.isProxyRunning.value)
+    }
+
+    @Test
+    fun `enabling with Proxy node mode is allowed and starts proxy`() {
+        val f = HttpsTestFixtures(
+            routingMode = AppPreferences.ROUTING_MODE_PROXY_VPN,
+            activeProxyType = AppPreferences.PROXY_TYPE_NODE,
+        )
+        every { f.engine.startStackMitm(any()) } returns TEST_PEM
+        val vm = HttpsFilteringViewModel(f.app)
+        vm.awaitLoaded()
+
+        vm.toggleEnabled(true)
+
+        awaitTrue(message = "https filtering enabled alongside proxy node") { vm.isEnabled.value }
         coVerify { f.prefs.setHttpsFilteringEnabled(true) }
-        coVerify { f.prefs.setRoutingMode(AppPreferences.ROUTING_MODE_DIRECT) }
-        verify { f.engine.setUseTcpStack(true) }
-        verify { f.engine.setMitmAllowedUIDs("10100,10300") }
-        verify { f.engine.setExtraPassthroughSuffixes(any()) }
-        assertTrue(vm.isProxyRunning.value)
-        assertEquals(TEST_PEM, vm.caCertPem.value)
+        assertFalse(vm.isProxyVpnActive.value)
+    }
+
+    @Test
+    fun `enabling when cert is marked not installed emits CertNotInstalled without starting proxy`() {
+        val f = HttpsTestFixtures()
+        val vm = HttpsFilteringViewModel(f.app)
+        vm.awaitLoaded()
+        vm.verifyCert()
+        awaitTrue { vm.certStatus.value == CertStatus.NOT_INSTALLED }
+
+        val events = vm.recordEvents()
+        vm.toggleEnabled(true)
+        awaitTrue { HttpsFilteringEvent.CertNotInstalled in events }
+
+        assertFalse(vm.isEnabled.value)
+        assertFalse(vm.isProxyRunning.value)
+        coVerify(exactly = 0) { f.prefs.setHttpsFilteringEnabled(true) }
     }
 
     @Test
@@ -191,7 +219,7 @@ class HttpsFilteringViewModelTest {
     }
 
     @Test
-    fun `disabling stops the MITM stack and clears the CA`() {
+    fun `disabling stops the proxy and persists state`() {
         val f = HttpsTestFixtures(httpsEnabled = true)
         every { f.engine.getMitmCACert(any()) } returns TEST_PEM
         val vm = HttpsFilteringViewModel(f.app)
@@ -201,11 +229,8 @@ class HttpsFilteringViewModelTest {
         vm.toggleEnabled(false)
         awaitTrue { HttpsFilteringEvent.ProxyStopped in events }
 
-        verify { f.engine.stopStackMitm() }
-        verify { f.engine.setUseTcpStack(false) }
         assertFalse(vm.isEnabled.value)
         assertFalse(vm.isProxyRunning.value)
-        assertNull(vm.caCertPem.value)
         coVerify { f.prefs.setHttpsFilteringEnabled(false) }
     }
 

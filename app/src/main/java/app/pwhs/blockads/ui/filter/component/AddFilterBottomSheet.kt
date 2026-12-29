@@ -50,11 +50,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -66,7 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -75,26 +74,40 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.FilterList
+import app.pwhs.blockads.ui.component.AppModalBottomSheet
+import app.pwhs.blockads.ui.filter.dialog.CreateFilterTagDialog
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddFilterBottomSheet(
     onDismiss: () -> Unit,
-    onAdd: (name: String, url: String, buildLocally: Boolean) -> Unit,
+    onAdd: (name: String, url: String, category: String, buildLocally: Boolean) -> Unit,
     modifier: Modifier = Modifier,
     filterToEdit: FilterList? = null,
-    onEdit: ((filter: FilterList, name: String, url: String, buildLocally: Boolean) -> Unit)? = null,
+    onEdit: ((filter: FilterList, name: String, url: String, category: String, buildLocally: Boolean) -> Unit)? = null,
+    availableTags: Set<String> = emptySet(),
+    defaultCategory: String = "",
+    onCreateTag: ((String) -> Unit)? = null,
     existingUrls: List<String> = emptyList(),
     isValidating: Boolean = false,
-    progress: Int? = null
+    progress: Int? = null,
+    progressDetail: String? = null,
+    defaultBuildLocally: Boolean = false
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
 
     val isEditMode = filterToEdit != null
     var name by remember(filterToEdit) { mutableStateOf(filterToEdit?.name ?: "") }
+    var category by remember(filterToEdit, defaultCategory) {
+        mutableStateOf(
+            filterToEdit?.category?.takeIf { it.isNotBlank() && it != FilterList.CATEGORY_AD }
+                ?: defaultCategory
+        )
+    }
+    var showCreateTagDialog by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("") }
     var urlList by remember(filterToEdit) {
         mutableStateOf(
@@ -104,8 +117,8 @@ fun AddFilterBottomSheet(
             } ?: emptyList()
         )
     }
-    var buildLocally by remember(filterToEdit) {
-        mutableStateOf(filterToEdit?.trieUrl?.startsWith("local://") == true)
+    var buildLocally by remember(filterToEdit, defaultBuildLocally) {
+        mutableStateOf(filterToEdit?.let { it.trieUrl.startsWith("local://") } ?: defaultBuildLocally)
     }
     var showFormatsHelp by remember { mutableStateOf(false) }
 
@@ -158,9 +171,14 @@ fun AddFilterBottomSheet(
         }
     }
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = handleDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = !isValidating,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !isValidating,
+            shouldDismissOnClickOutside = !isValidating,
+        ),
         modifier = modifier
             .imePadding()
             .navigationBarsPadding(),
@@ -176,63 +194,11 @@ fun AddFilterBottomSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Header: Icon + Title + Help '?' toggle button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .background(
-                                MaterialTheme.colorScheme.primaryContainer,
-                                RoundedCornerShape(14.dp)
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isEditMode) Icons.Outlined.Edit else Icons.AutoMirrored.Outlined.PlaylistAdd,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = if (isEditMode) stringResource(R.string.filter_edit_title) else stringResource(R.string.settings_add_filter_title),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = stringResource(R.string.filter_custom),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // Help Button '?'
-                FilledTonalIconButton(
-                    onClick = { showFormatsHelp = !showFormatsHelp },
-                    colors = if (showFormatsHelp) {
-                        IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        )
-                    } else {
-                        IconButtonDefaults.filledTonalIconButtonColors()
-                    }
-                ) {
-                    Icon(
-                        imageVector = if (showFormatsHelp) Icons.AutoMirrored.Filled.Help else Icons.AutoMirrored.Outlined.HelpOutline,
-                        contentDescription = stringResource(R.string.filter_supported_formats_title)
-                    )
-                }
-            }
+            AddFilterSheetHeader(
+                isEditMode = isEditMode,
+                showFormatsHelp = showFormatsHelp,
+                onToggleFormatsHelp = { showFormatsHelp = !showFormatsHelp }
+            )
 
             // Expandable Help Card detailing supported formats
             AnimatedVisibility(
@@ -273,6 +239,14 @@ fun AddFilterBottomSheet(
                 )
             )
 
+            // Filter Classification Tag Selector
+            FilterTagSelector(
+                tags = availableTags,
+                selectedTag = category,
+                onSelectTag = { category = it },
+                onCreateNewTag = { showCreateTagDialog = true }
+            )
+
             // URL Input Row + Add Button
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -299,7 +273,8 @@ fun AddFilterBottomSheet(
                         } else if (urlInput.isEmpty() && !isValidating) {
                             IconButton(
                                 onClick = {
-                                    clipboardManager.getText()?.text?.let { text ->
+                                    clipboard.nativeClipboard.primaryClip
+                                        ?.getItemAt(0)?.text?.toString()?.let { text ->
                                         if (text.contains("\n")) {
                                             addUrlFromInput(text)
                                         } else {
@@ -383,8 +358,13 @@ fun AddFilterBottomSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val statusText = if (!progressDetail.isNullOrBlank()) {
+                            "${stringResource(R.string.settings_updating)} ($progressDetail)"
+                        } else {
+                            stringResource(R.string.settings_updating)
+                        }
                         Text(
-                            text = stringResource(R.string.settings_updating),
+                            text = statusText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Medium
@@ -425,10 +405,11 @@ fun AddFilterBottomSheet(
                     onClick = {
                         if (isValid && !isValidating) {
                             val targetUrls = effectiveUrls.joinToString("\n")
-                            if (isEditMode && filterToEdit != null) {
-                                onEdit?.invoke(filterToEdit, nameTrimmed, targetUrls, buildLocally)
+                            val finalCategory = category.ifBlank { FilterList.CATEGORY_AD }
+                            if (filterToEdit != null) {
+                                onEdit?.invoke(filterToEdit, nameTrimmed, targetUrls, finalCategory, buildLocally)
                             } else {
-                                onAdd(nameTrimmed, targetUrls, buildLocally)
+                                onAdd(nameTrimmed, targetUrls, finalCategory, buildLocally)
                             }
                         }
                     },
@@ -467,5 +448,17 @@ fun AddFilterBottomSheet(
                 }
             }
         }
+    }
+
+    if (showCreateTagDialog) {
+        CreateFilterTagDialog(
+            onDismiss = { showCreateTagDialog = false },
+            onConfirm = { newTag ->
+                onCreateTag?.invoke(newTag)
+                category = newTag
+                showCreateTagDialog = false
+            },
+            existingTags = availableTags
+        )
     }
 }

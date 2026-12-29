@@ -5,19 +5,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -42,16 +45,31 @@ fun FirewallTopBar(
     enabledCount: Int,
     allUserEnabled: Boolean,
     allSystemEnabled: Boolean,
+    isSearchVisible: Boolean,
+    onToggleSearch: () -> Unit,
     onToggleFirewall: (Boolean) -> Unit,
+    onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
     onToggleAllUserApps: () -> Unit,
     onToggleAllSystemApps: () -> Unit,
+    canNavigateBack: Boolean = false,
+    onNavigateBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showMenuDropdown by remember { mutableStateOf(false) }
 
     TopAppBar(
         modifier = modifier,
+        navigationIcon = {
+            if (canNavigateBack) {
+                IconButton(onClick = onNavigateBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.accessibility_navigate_back)
+                    )
+                }
+            }
+        },
         title = {
             Column {
                 Text(
@@ -78,26 +96,31 @@ fun FirewallTopBar(
             Row(
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Switch(
+                LiquidGlassSwitch(
                     checked = isFirewallEnabled,
                     onCheckedChange = onToggleFirewall,
                     modifier = Modifier.scale(0.85f),
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = MaterialTheme.colorScheme.primary
-                    )
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = onToggleSearch) {
                     Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = stringResource(R.string.app_management_refresh)
+                        imageVector = if (isSearchVisible) Icons.Default.Close else Icons.Default.Search,
+                        contentDescription = "Search",
+                        tint = TextSecondary
+                    )
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = stringResource(R.string.firewall_settings_title),
+                        tint = TextSecondary
                     )
                 }
                 IconButton(onClick = { showMenuDropdown = true }) {
                     Icon(
                         imageVector = Icons.Default.MoreVert,
-                        contentDescription = null
+                        contentDescription = null,
+                        tint = TextSecondary
                     )
                 }
             }
@@ -107,6 +130,19 @@ fun FirewallTopBar(
                 expanded = showMenuDropdown,
                 onDismissRequest = { showMenuDropdown = false }
             ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.app_management_refresh)) },
+                    onClick = {
+                        showMenuDropdown = false
+                        onRefresh()
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null
+                        )
+                    }
+                )
                 DropdownMenuItem(
                     text = {
                         Text(

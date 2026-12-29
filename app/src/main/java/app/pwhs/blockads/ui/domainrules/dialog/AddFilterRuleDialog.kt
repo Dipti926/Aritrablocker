@@ -1,10 +1,13 @@
 package app.pwhs.blockads.ui.domainrules.dialog
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,14 +27,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.domainrules.InstalledAppOption
 import android.app.Activity
 import android.graphics.Color as AndroidColor
 import androidx.compose.runtime.Composable
@@ -50,6 +54,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,44 +63,40 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.theme.DangerRed
+import app.pwhs.blockads.ui.theme.NeonGreen
 
-private val FILTER_TYPES = listOf(
-    "HOST-SUFFIX",
-    "HOST",
-    "HOST-KEYWORD",
-    "IP-CIDR",
-    "IP-CIDR6",
-    "GEOIP",
-    "USER-AGENT",
-    "FINAL"
-)
-private val FILTER_POLICIES = listOf("REJECT", "DIRECT", "PROXY")
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FilterRuleDialog(
     onDismiss: () -> Unit,
-    onSave: (type: String, param: String, policy: String) -> Unit,
+    onSave: (type: String, param: String, policy: String, packageName: String) -> Unit,
     modifier: Modifier = Modifier,
     title: String = stringResource(R.string.filter_rule_title),
     subtitle: String = stringResource(R.string.filter_rule_subtitle),
-    initialType: String = "HOST-SUFFIX",
+    initialType: String = "HOST",
     initialParam: String = "",
-    initialPolicy: String = "REJECT"
+    initialPolicy: String = "REJECT",
+    initialPackageName: String = "",
+    installedApps: List<InstalledAppOption> = emptyList(),
 ) {
     var type by remember(initialType) { mutableStateOf(initialType) }
     var param by remember(initialParam) { mutableStateOf(initialParam) }
     var policy by remember(initialPolicy) { mutableStateOf(initialPolicy) }
+    var packageName by remember(initialPackageName) { mutableStateOf(initialPackageName) }
 
-    var showTypeDropdown by remember { mutableStateOf(false) }
-    var showPolicyDropdown by remember { mutableStateOf(false) }
+    var showTypePickerSheet by remember { mutableStateOf(false) }
+    var showAppPickerDialog by remember { mutableStateOf(false) }
+    var showParamAppPicker by remember { mutableStateOf(false) }
     var showDocSheet by remember { mutableStateOf(false) }
 
-    val isConfirmEnabled = remember(type, param, policy) {
+    val paramError = remember(type, param) { validateRuleParam(type, param) }
+
+    val isConfirmEnabled = remember(type, param, policy, paramError) {
         if (type.equals("FINAL", ignoreCase = true)) {
             policy.isNotBlank()
         } else {
-            type.isNotBlank() && param.isNotBlank() && policy.isNotBlank()
+            type.isNotBlank() && param.isNotBlank() && policy.isNotBlank() && paramError == null
         }
     }
 
@@ -162,7 +163,7 @@ fun FilterRuleDialog(
                         contentDescription = stringResource(R.string.wireguard_action_save),
                         enabled = isConfirmEnabled,
                         onClick = {
-                            onSave(type, param, policy)
+                            onSave(type, param, policy, packageName)
                             onDismiss()
                         }
                     )
@@ -215,109 +216,211 @@ fun FilterRuleDialog(
                         )
                     }
                 }
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    UnderlineInputField(
-                        value = type,
-                        onValueChange = { type = it },
-                        placeholder = stringResource(R.string.rule_field_type),
-                        onClick = { showTypeDropdown = true }
-                    )
+                UnderlineInputField(
+                    value = type,
+                    onValueChange = { type = it },
+                    placeholder = stringResource(R.string.rule_field_type),
+                    onClick = { showTypePickerSheet = true }
+                )
 
-                    DropdownMenu(
-                        expanded = showTypeDropdown,
-                        onDismissRequest = { showTypeDropdown = false }
-                    ) {
-                        FILTER_TYPES.forEach { opt ->
-                            DropdownMenuItem(
-                                text = { Text(opt) },
-                                onClick = {
-                                    type = opt
-                                    showTypeDropdown = false
-                                }
-                            )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.Info,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            text = {
-                                Text(
-                                    text = stringResource(R.string.rule_docs_title),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            },
-                            onClick = {
-                                showTypeDropdown = false
-                                showDocSheet = true
-                            }
-                        )
-                    }
+                val typeDescriptionRes = when (type.uppercase()) {
+                    "HOST-SUFFIX", "DOMAIN-SUFFIX" -> R.string.rule_type_desc_host_suffix
+                    "HOST", "DOMAIN" -> R.string.rule_type_desc_host
+                    "HOST-KEYWORD", "DOMAIN-KEYWORD" -> R.string.rule_type_desc_host_keyword
+                    "HOST-WILDCARD", "DOMAIN-WILDCARD", "PROCESS-NAME-WILDCARD", "PROCESS-PATH-WILDCARD" ->
+                        R.string.rule_type_desc_host_wildcard
+                    "HOST-REGEX", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX" ->
+                        R.string.rule_type_desc_host_regex
+                    "IP-CIDR", "SRC-IP-CIDR" -> R.string.rule_type_desc_ip_cidr
+                    "IP-CIDR6" -> R.string.rule_type_desc_ip_cidr6
+                    "GEOIP", "SRC-GEOIP" -> R.string.rule_type_desc_geoip
+                    "USER-AGENT" -> R.string.rule_type_desc_user_agent
+                    "FINAL", "MATCH" -> R.string.rule_type_desc_final
+                    else -> null
+                }
+                val typeDescriptionText = typeDescriptionRes?.let { stringResource(it) }
+                    ?: RuleTypeCatalog.find(type)?.summary
+                if (!typeDescriptionText.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = typeDescriptionText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                    )
                 }
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
                 // Field 2: Param *
+                val upperType = type.uppercase()
                 val isParamRequired = !type.equals("FINAL", ignoreCase = true)
-                val paramPlaceholder = when (type.uppercase()) {
-                    "HOST-SUFFIX" -> stringResource(R.string.rule_param_hint_host_suffix)
-                    "HOST" -> stringResource(R.string.rule_param_hint_host)
-                    "HOST-KEYWORD" -> stringResource(R.string.rule_param_hint_host_keyword)
-                    "IP-CIDR" -> stringResource(R.string.rule_param_hint_ip_cidr)
+                val paramPlaceholder = when (upperType) {
+                    "HOST-SUFFIX", "DOMAIN-SUFFIX" -> stringResource(R.string.rule_param_hint_host_suffix)
+                    "HOST", "DOMAIN" -> stringResource(R.string.rule_param_hint_host)
+                    "HOST-KEYWORD", "DOMAIN-KEYWORD" -> stringResource(R.string.rule_param_hint_host_keyword)
+                    "HOST-WILDCARD", "DOMAIN-WILDCARD" -> stringResource(R.string.rule_param_hint_host_wildcard)
+                    "HOST-REGEX", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX" ->
+                        stringResource(R.string.rule_param_hint_host_regex)
+                    "GEOSITE" -> "e.g. private, apple, category-ads"
+                    "IP-CIDR", "SRC-IP-CIDR" -> stringResource(R.string.rule_param_hint_ip_cidr)
                     "IP-CIDR6" -> stringResource(R.string.rule_param_hint_ip_cidr6)
-                    "GEOIP" -> stringResource(R.string.rule_param_hint_geoip)
+                    "IP-SUFFIX", "SRC-IP-SUFFIX" -> "e.g. 0.0.0.1/8"
+                    "GEOIP", "SRC-GEOIP" -> stringResource(R.string.rule_param_hint_geoip)
+                    "DST-PORT", "SRC-PORT", "IN-PORT" -> "e.g. 443, 853, 3478/19302-19309"
+                    "NETWORK" -> "TCP or UDP"
+                    "UID" -> "e.g. 10123"
+                    "IN-TYPE" -> "e.g. TUN, DNS, HTTP"
+                    "AND", "OR", "NOT" -> "e.g. ((NETWORK,UDP),(DST-PORT,443))"
                     "USER-AGENT" -> stringResource(R.string.rule_param_hint_user_agent)
-                    "FINAL" -> stringResource(R.string.rule_param_hint_final)
+                    "FINAL", "MATCH" -> stringResource(R.string.rule_param_hint_final)
                     else -> stringResource(R.string.rule_field_param_hint)
                 }
 
                 FormFieldLabel(label = stringResource(R.string.rule_field_param), isRequired = isParamRequired)
-                UnderlineInputField(
-                    value = if (type.equals("FINAL", ignoreCase = true)) "" else param,
-                    onValueChange = { param = it },
-                    placeholder = paramPlaceholder,
-                    enabled = isParamRequired
-                )
+                if (upperType == "NETWORK") {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        QUICK_NETWORKS.forEach { net ->
+                            FilterChip(
+                                selected = param.equals(net, ignoreCase = true),
+                                onClick = { param = net },
+                                label = { Text(net) }
+                            )
+                        }
+                    }
+                } else {
+                    UnderlineInputField(
+                        value = if (!isParamRequired) "" else param,
+                        onValueChange = { param = it },
+                        placeholder = paramPlaceholder,
+                        enabled = isParamRequired
+                    )
+                    if (upperType == "GEOIP" || upperType == "SRC-GEOIP") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(top = 8.dp)
+                        ) {
+                            QUICK_COUNTRIES.forEach { code ->
+                                FilterChip(
+                                    selected = param.equals(code, ignoreCase = true),
+                                    onClick = { param = code },
+                                    label = { Text(code) }
+                                )
+                            }
+                        }
+                    } else if (upperType == "PROCESS-NAME" && installedApps.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        FilterChip(
+                            selected = false,
+                            onClick = { showParamAppPicker = true },
+                            label = { Text(stringResource(R.string.rule_pick_app_title)) }
+                        )
+                    }
+                }
+                if (paramError != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = paramError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
                 // Field 3: Policy *
                 FormFieldLabel(label = stringResource(R.string.rule_field_policy), isRequired = true)
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    val displayPolicy = when (policy.uppercase()) {
-                        "DIRECT" -> "DIRECT (Whitelist)"
-                        "REJECT" -> "REJECT (Blocklist)"
-                        else -> policy
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FILTER_POLICIES.forEach { pol ->
+                        val isSelected = policy.equals(pol, ignoreCase = true)
+                        val accent = when (pol) {
+                            "REJECT", "REJECT-DROP" -> DangerRed
+                            "DIRECT", "PASS", "PASS-RULE" -> NeonGreen
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { policy = pol },
+                            label = {
+                                Text(
+                                    text = pol,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = accent.copy(alpha = 0.16f),
+                                selectedLabelColor = accent
+                            )
+                        )
                     }
-                    UnderlineInputField(
-                        value = displayPolicy,
-                        onValueChange = { policy = it },
-                        placeholder = stringResource(R.string.rule_field_policy_hint),
-                        onClick = { showPolicyDropdown = true }
+                }
+                val polDesc = policyDescription(policy)
+                if (polDesc.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = polDesc,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                     )
+                }
 
-                    DropdownMenu(
-                        expanded = showPolicyDropdown,
-                        onDismissRequest = { showPolicyDropdown = false }
-                    ) {
-                        FILTER_POLICIES.forEach { pol ->
-                            val label = when (pol) {
-                                "DIRECT" -> "DIRECT (Whitelist)"
-                                "REJECT" -> "REJECT (Blocklist)"
-                                else -> pol
-                            }
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                onClick = {
-                                    policy = pol
-                                    showPolicyDropdown = false
-                                }
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // Field 4: Target App (Optional — empty = Global)
+                val appLabelMap = remember(installedApps) {
+                    installedApps.associate { it.packageName to it.label }
+                }
+                val targetAppLabel = formatPackageNamesLabel(packageName, appLabelMap)
+                    ?: stringResource(R.string.rule_target_app_all)
+                FormFieldLabel(label = stringResource(R.string.rule_field_target_app), isRequired = false)
+                UnderlineInputField(
+                    value = targetAppLabel,
+                    onValueChange = {},
+                    placeholder = stringResource(R.string.rule_target_app_all),
+                    onClick = { showAppPickerDialog = true }
+                )
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // Live Rule Preview
+                val previewRule = remember(type, param, policy) {
+                    val cleanType = type.trim().uppercase()
+                    val cleanPolicy = policy.trim().uppercase()
+                    if (cleanType == "FINAL") "$cleanType,$cleanPolicy"
+                    else "$cleanType,${param.trim().ifEmpty { "<param>" }},$cleanPolicy"
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "RULE PREVIEW",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = previewRule,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (packageName.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Apps: $targetAppLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -325,6 +428,48 @@ fun FilterRuleDialog(
 
                 Spacer(modifier = Modifier.height(32.dp))
             }
+        }
+
+        if (showTypePickerSheet) {
+            RuleTypePickerSheet(
+                selectedType = type,
+                onSelectType = { selected ->
+                    type = selected
+                    if (selected.equals("NETWORK", ignoreCase = true) && param.isBlank()) {
+                        param = "UDP"
+                    }
+                },
+                onOpenDocs = { showDocSheet = true },
+                onDismiss = { showTypePickerSheet = false }
+            )
+        }
+
+        if (showAppPickerDialog) {
+            AppMultiPickerBottomSheet(
+                title = stringResource(R.string.rule_pick_app_title),
+                installedApps = installedApps,
+                selected = parsePackageNameSet(packageName),
+                allAppsLabel = stringResource(R.string.rule_target_app_all),
+                onConfirm = { selected ->
+                    packageName = selected.sorted().joinToString(",")
+                    showAppPickerDialog = false
+                },
+                onDismiss = { showAppPickerDialog = false }
+            )
+        }
+
+        if (showParamAppPicker) {
+            AppMultiPickerBottomSheet(
+                title = stringResource(R.string.rule_pick_app_title),
+                installedApps = installedApps,
+                selected = if (param.isNotBlank()) setOf(param.trim()) else emptySet(),
+                allAppsLabel = stringResource(R.string.rule_target_app_all),
+                onConfirm = { selected ->
+                    selected.firstOrNull()?.let { param = it }
+                    showParamAppPicker = false
+                },
+                onDismiss = { showParamAppPicker = false }
+            )
         }
 
         if (showDocSheet) {
@@ -336,12 +481,14 @@ fun FilterRuleDialog(
 @Composable
 fun AddFilterRuleDialog(
     initialPolicy: String = "REJECT",
+    installedApps: List<InstalledAppOption> = emptyList(),
     onDismiss: () -> Unit,
-    onSave: (type: String, param: String, policy: String) -> Unit,
+    onSave: (type: String, param: String, policy: String, packageName: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     FilterRuleDialog(
         initialPolicy = initialPolicy,
+        installedApps = installedApps,
         onDismiss = onDismiss,
         onSave = onSave,
         modifier = modifier

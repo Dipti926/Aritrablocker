@@ -12,6 +12,7 @@ import app.pwhs.blockads.data.dao.FilterListDao
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.repository.CustomFilterManager
 import app.pwhs.blockads.data.repository.FilterListRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -88,6 +89,15 @@ class FilterUpdateWorker(
             // Always reload engine in case any filters updated their binaries
             filterListRepository.loadAllEnabledFilters()
 
+            // 3. Silently check & update on-device AI model if user opted into AI Domain Shield
+            runCatching {
+                if (appPreferences.getAiDomainShieldEnabledSnapshot()) {
+                    getKoin().getOrNull<app.pwhs.blockads.data.remote.AiModelDownloadManager>()
+                        ?.downloadOrUpdate()
+                        ?.onSuccess { filterListRepository.reloadAiClassifier() }
+                }
+            }
+
             if (isAnySuccess) {
                 // Show notification based on preference
                 when (notificationType) {
@@ -131,6 +141,8 @@ class FilterUpdateWorker(
                 }
                 Result.retry()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Timber.e(e, "Filter update failed")
             Result.failure()
@@ -166,7 +178,7 @@ class FilterUpdateWorker(
         val notification = NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(message)
-            .setSmallIcon(if (isSuccess) R.drawable.ic_check else R.drawable.ic_error)
+            .setSmallIcon(if (isSuccess) R.drawable.ic_notif_shield_active else R.drawable.ic_notif_shield_error)
             .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .apply {

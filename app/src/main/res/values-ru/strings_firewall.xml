@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="firewall_prompt_toggle_title">Спрашивать при подключении</string>
+    <string name="firewall_prompt_toggle_desc">Спрашивать перед разрешением доступа к сети для приложений без правила</string>
+    <string name="firewall_prompt_channel_name">Запросы брандмауэра</string>
+    <string name="firewall_prompt_channel_desc">Спрашивает, может ли приложение выходить в интернет</string>
+    <string name="firewall_prompt_notification_title">%1$s запрашивает доступ в интернет</string>
+    <string name="firewall_prompt_notification_text">%1$s заблокировано до вашего решения</string>
+    <string name="firewall_prompt_action_allow">Разрешить</string>
+    <string name="firewall_prompt_action_block">Заблокировать</string>
+    <string name="firewall_prompt_dialog_title">%1$s запрашивает доступ в интернет</string>
+    <string name="firewall_prompt_dialog_message">Доступ к сети для этого приложения приостановлен до вашего выбора.</string>
+    <string name="firewall_prompt_dialog_pending">Ожидает ещё %1$d прилож.</string>
+    <string name="firewall_prompt_always_allow">Всегда разрешать</string>
+    <string name="firewall_prompt_allow_once">Разрешить один раз</string>
+    <string name="firewall_prompt_dialog_multi_title">%1$d приложений запрашивают доступ в интернет</string>
+    <string name="firewall_prompt_later">Позже</string>
+    <string name="firewall_prompt_pending_banner">%1$d прилож. ожидает разрешения</string>
+    <string name="firewall_prompt_reopen">Проверить</string>
+    <string name="firewall_settings_title">Настройки брандмауэра</string>
+    <string name="firewall_settings_section_general">Общие</string>
+    <string name="firewall_settings_section_behavior">Поведение по умолчанию</string>
+    <string name="firewall_settings_enable_desc">Управление доступом приложений в интернет через Wi-Fi и мобильную сеть</string>
+    <string name="firewall_block_roaming">Блокировать в роуминге</string>
+    <string name="firewall_network_roaming">Роуминг</string>
+    <string name="firewall_block_lan">Блокировать локальную сеть (LAN)</string>
+    <string name="firewall_network_lan">LAN</string>
+    <string name="firewall_schedule_preset_everyday">Каждый день</string>
+    <string name="firewall_schedule_preset_weekdays">Будни</string>
+    <string name="firewall_schedule_preset_weekends">Выходные</string>
+    <string name="firewall_config_tab_general">Общие</string>
+    <string name="firewall_block_new_apps_title">Блокировать новые приложения по умолчанию</string>
+    <string name="firewall_block_new_apps_desc">Автоматически блокировать доступ в интернет для недавно установленных приложений</string>
+</resources>

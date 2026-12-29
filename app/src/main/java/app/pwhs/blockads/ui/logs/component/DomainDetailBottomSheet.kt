@@ -8,43 +8,57 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.DnsLogEntry
+import app.pwhs.blockads.data.entities.RuleType
 import app.pwhs.blockads.data.repository.FilterListRepository
+import app.pwhs.blockads.ui.component.AppModalBottomSheet
+import app.pwhs.blockads.ui.component.CountryFlag
+import app.pwhs.blockads.ui.logs.LogViewModel
 import app.pwhs.blockads.ui.theme.DangerRed
-import app.pwhs.blockads.ui.theme.TextSecondary
 import app.pwhs.blockads.ui.theme.WhitelistAmber
 import app.pwhs.blockads.utils.formatTimestamp
+import app.pwhs.blockads.utils.toDisplayInfo
 import com.google.accompanist.drawablepainter.rememberDrawablePainter
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,14 +67,58 @@ fun DomainDetailBottomSheet(
     entry: DnsLogEntry,
     isWhitelisted: Boolean,
     filterNames: Map<String, String> = emptyMap(),
+    showWebsiteIcons: Boolean = false,
     onDismiss: () -> Unit,
     onCopyDomain: () -> Unit,
     onAddToWhiteList: () -> Unit,
     onAddToCustomBlockRules: () -> Unit,
     onAddWildcardWhitelist: () -> Unit,
-    viewModel: app.pwhs.blockads.ui.logs.LogViewModel,
-    modifier: Modifier = Modifier
+    viewModel: LogViewModel,
+    modifier: Modifier = Modifier,
 ) {
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
+
+    AppModalBottomSheet(
+        modifier = modifier,
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        DomainDetailContent(
+            entry = entry,
+            isWhitelisted = isWhitelisted,
+            filterNames = filterNames,
+            showWebsiteIcons = showWebsiteIcons,
+            onCopyDomain = onCopyDomain,
+            onAddToWhiteList = onAddToWhiteList,
+            onAddToCustomBlockRules = onAddToCustomBlockRules,
+            onAddWildcardWhitelist = onAddWildcardWhitelist,
+            onDismiss = onDismiss,
+            viewModel = viewModel,
+            modifier = Modifier
+                .heightIn(max = maxSheetHeight)
+                .navigationBarsPadding()
+        )
+    }
+}
+
+@Composable
+fun DomainDetailContent(
+    entry: DnsLogEntry,
+    isWhitelisted: Boolean,
+    filterNames: Map<String, String> = emptyMap(),
+    showWebsiteIcons: Boolean = false,
+    onCopyDomain: () -> Unit,
+    onAddToWhiteList: () -> Unit,
+    onAddToCustomBlockRules: () -> Unit,
+    onAddWildcardWhitelist: () -> Unit,
+    viewModel: LogViewModel,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null,
+) {
+    val unknownLabel = stringResource(R.string.log_unknown_app)
+    val displayInfo = remember(entry, unknownLabel) { entry.toDisplayInfo(unknownLabel) }
+
     val statusColor = when {
         isWhitelisted -> WhitelistAmber
         entry.isBlocked -> DangerRed
@@ -72,349 +130,299 @@ fun DomainDetailBottomSheet(
         else -> stringResource(R.string.log_status_allowed)
     }
 
-    // State for fetching specific blocking lists
-    val blockingLists = remember { androidx.compose.runtime.mutableStateOf<List<String>?>(null) }
-
+    val blockingLists = remember(entry) { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(entry) {
-        if (entry.isBlocked && entry.blockedBy.equals(FilterListRepository.BLOCK_REASON_FILTER_LIST, ignoreCase = true)) {
-            viewModel.getBlockingFilterLists(entry.domain) { lists ->
-                blockingLists.value = lists
-            }
+        if (entry.isBlocked && (
+                entry.blockedBy.equals(FilterListRepository.BLOCK_REASON_FILTER_LIST, ignoreCase = true) ||
+                    entry.blockedBy.equals(FilterListRepository.BLOCK_REASON_SECURITY, ignoreCase = true)
+                )
+        ) {
+            viewModel.getBlockingFilterLists(entry.domain) { lists -> blockingLists.value = lists }
         }
     }
 
     val blockedFirewallPackages by viewModel.blockedFirewallPackages.collectAsStateWithLifecycle()
+    val whitelistedApps by viewModel.whitelistedApps.collectAsStateWithLifecycle()
+    val perAppDomainRules by viewModel.perAppDomainRules.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val appIcon: Drawable? = remember(entry.packageName) {
+        LogAppIconCache.get(context, entry.packageName)
+    }
 
-    ModalBottomSheet(
-        modifier = modifier,
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(),
-        containerColor = MaterialTheme.colorScheme.background
+    val isValidApp = entry.packageName.isNotBlank() &&
+        entry.packageName != "android" &&
+        !entry.packageName.startsWith("local.")
+    val displayApp = entry.appName.ifBlank { entry.packageName.substringAfterLast('.') }
+
+    val domainActions = if (displayInfo.isDomainTarget) buildList {
+        if (!isWhitelisted && !entry.isBlocked) {
+            add(
+                DetailActionItem(
+                    icon = Icons.Default.Block,
+                    tint = DangerRed,
+                    title = stringResource(R.string.block_this_domain),
+                    onClick = onAddToCustomBlockRules
+                )
+            )
+        }
+        if (!isWhitelisted) {
+            add(
+                DetailActionItem(
+                    icon = Icons.AutoMirrored.Filled.PlaylistAdd,
+                    tint = WhitelistAmber,
+                    title = stringResource(R.string.log_action_whitelist),
+                    onClick = onAddToWhiteList
+                )
+            )
+            add(
+                DetailActionItem(
+                    icon = Icons.Default.Public,
+                    tint = WhitelistAmber,
+                    title = stringResource(R.string.log_wildcard_whitelist_domain),
+                    onClick = onAddWildcardWhitelist
+                )
+            )
+        }
+        if (isValidApp) {
+            val targetRuleType = if (entry.isBlocked) RuleType.ALLOW.name else RuleType.BLOCK.name
+            val hasPerAppRule = Triple(
+                entry.domain.trim().lowercase(),
+                entry.packageName.trim(),
+                targetRuleType
+            ) in perAppDomainRules
+            add(
+                DetailActionItem(
+                    icon = when {
+                        hasPerAppRule -> Icons.Default.Close
+                        entry.isBlocked -> Icons.Default.Check
+                        else -> Icons.Default.Block
+                    },
+                    tint = when {
+                        hasPerAppRule -> WhitelistAmber
+                        entry.isBlocked -> MaterialTheme.colorScheme.primary
+                        else -> DangerRed
+                    },
+                    title = stringResource(
+                        when {
+                            hasPerAppRule && entry.isBlocked -> R.string.log_action_remove_allow_for_app
+                            hasPerAppRule -> R.string.log_action_remove_block_for_app
+                            entry.isBlocked -> R.string.log_action_allow_for_app
+                            else -> R.string.log_action_block_for_app
+                        },
+                        displayApp
+                    ),
+                    subtitle = entry.domain,
+                    onClick = {
+                        viewModel.toggleDomainRuleForApp(
+                            domain = entry.domain,
+                            packageName = entry.packageName,
+                            isBlock = !entry.isBlocked
+                        )
+                    }
+                )
+            )
+        }
+    } else emptyList()
+
+    val appActions = if (isValidApp) {
+        val isAppInFirewall = blockedFirewallPackages.contains(entry.packageName)
+        val isAppWhitelisted = whitelistedApps.contains(entry.packageName)
+        listOf(
+            DetailActionItem(
+                icon = if (isAppInFirewall) Icons.Default.Shield else Icons.Default.Block,
+                tint = if (isAppInFirewall) WhitelistAmber else DangerRed,
+                title = "${stringResource(R.string.firewall_title)}: ${
+                    stringResource(if (isAppInFirewall) R.string.log_action_unblock else R.string.log_action_block)
+                }",
+                onClick = { viewModel.toggleAppFirewall(entry.packageName) }
+            ),
+            DetailActionItem(
+                icon = Icons.Default.Shield,
+                tint = if (isAppWhitelisted) MaterialTheme.colorScheme.primary else WhitelistAmber,
+                title = stringResource(
+                    if (isAppWhitelisted) R.string.log_action_unwhitelist_app
+                    else R.string.log_action_whitelist_app
+                ),
+                onClick = { viewModel.toggleWhitelistApp(entry.packageName) }
+            )
+        )
+    } else emptyList()
+
+    val summaryLine = buildString {
+        append(statusText)
+        append(" · ")
+        append(displayInfo.protocolOrType)
+        append(" · ")
+        append(formatTimestamp(entry.timestamp))
+        if (entry.responseTimeMs > 0) {
+            append(" · ")
+            append("${entry.responseTimeMs}ms")
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
     ) {
+        // Fixed non-scrolling header so dragging down on the header always drags the sheet
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (appIcon != null) {
+                Image(
+                    painter = rememberDrawablePainter(drawable = appIcon),
+                    contentDescription = entry.appName,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DomainFavicon(
+                        faviconDomain = displayInfo.faviconDomain,
+                        enabled = showWebsiteIcons,
+                        size = 18.dp
+                    )
+                    if (displayInfo.countryCode.isNotEmpty()) {
+                        CountryFlag(
+                            countryCode = displayInfo.countryCode,
+                            size = 17.dp
+                        )
+                    }
+                    HighlightedDomainText(
+                        subdomainPrefix = displayInfo.subdomainPrefix,
+                        rootDomain = displayInfo.rootDomain,
+                        style = MaterialTheme.typography.titleMedium,
+                        rootWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = summaryLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FilledTonalIconButton(
+                onClick = onCopyDomain,
+                modifier = Modifier.size(36.dp),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = stringResource(R.string.log_action_copy),
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            if (onDismiss != null) {
+                FilledTonalIconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = stringResource(R.string.cancel),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 8.dp)
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
         ) {
-            // Header with optional app icon
-            val context = LocalContext.current
-            val appIcon: Drawable? = remember(entry.packageName) {
-                if (entry.packageName.isNotEmpty() && entry.packageName.contains(".")) {
-                    try {
-                        context.packageManager.getApplicationIcon(entry.packageName)
-                    } catch (e: Exception) { null }
-                } else null
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (appIcon != null) {
-                    Image(
-                        painter = rememberDrawablePainter(drawable = appIcon),
-                        contentDescription = entry.appName,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
+            val detailRows = buildList {
+                if (displayInfo.displayAppName.isNotEmpty()) {
+                    add(stringResource(R.string.log_detail_app) to displayInfo.displayAppName)
                 }
-                Column {
-                    Text(
-                        text = entry.domain,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = statusColor
+                if (entry.resolvedIp.isNotEmpty()) {
+                    add(stringResource(R.string.log_detail_resolved_ip) to entry.resolvedIp)
+                }
+                if (entry.isBlocked && entry.blockedBy.isNotEmpty()) {
+                    add(
+                        stringResource(R.string.log_detail_blocked_by) to
+                            resolveBlockedByText(entry.blockedBy, blockingLists.value, filterNames)
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(16.dp))
 
-            // Detail info card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    DetailRow(
-                        label = stringResource(R.string.log_detail_query_type),
-                        value = entry.queryType
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    DetailRow(
-                        label = stringResource(R.string.log_detail_response_time),
-                        value = if (entry.responseTimeMs > 0) "${entry.responseTimeMs}ms"
-                        else stringResource(R.string.log_detail_na)
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    DetailRow(
-                        label = stringResource(R.string.log_detail_timestamp),
-                        value = formatTimestamp(entry.timestamp)
-                    )
-                    if (entry.appName.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        DetailRow(
-                            label = stringResource(R.string.log_detail_app),
-                            value = entry.appName
-                        )
-                    }
-                    if (entry.resolvedIp.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        DetailRow(
-                            label = stringResource(R.string.log_detail_resolved_ip),
-                            value = entry.resolvedIp
-                        )
-                    }
-                    if (entry.blockedBy.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        val blockedByText = when (entry.blockedBy.uppercase()) {
-                            FilterListRepository.BLOCK_REASON_CUSTOM_RULE ->
-                                stringResource(R.string.block_reason_custom_rule)
-                            FilterListRepository.BLOCK_REASON_FILTER_LIST -> {
-                                val baseText = stringResource(R.string.block_reason_filter_list)
-                                val lists = blockingLists.value
-                                if (lists == null) {
-                                    "$baseText (Loading...)"
-                                } else if (lists.isEmpty()) {
-                                    baseText
-                                } else {
-                                    "$baseText (${lists.joinToString(", ")})"
-                                }
-                            }
-                            FilterListRepository.BLOCK_REASON_SECURITY ->
-                                stringResource(R.string.block_reason_security)
-                            FilterListRepository.BLOCK_REASON_FIREWALL ->
-                                stringResource(R.string.block_reason_firewall)
-                            FilterListRepository.BLOCK_REASON_UPSTREAM_DNS.uppercase() ->
-                                stringResource(R.string.block_reason_upstream_dns)
-                            else -> {
-                                val ids = entry.blockedBy.split(",")
-                                val names = ids.mapNotNull { filterNames[it] }
-                                if (names.isNotEmpty()) names.joinToString(", ") else entry.blockedBy
-                            }
-                        }
-                        DetailRow(
-                            label = stringResource(R.string.log_detail_blocked_by),
-                            value = blockedByText
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Actions
-            if (!isWhitelisted && !entry.isBlocked) {
-                // Block action showing only when allowed and not whitelisted
+            if (detailRows.isNotEmpty()) {
                 Card(
-                    onClick = onAddToCustomBlockRules,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    shape = RoundedCornerShape(12.dp)
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Block,
-                            contentDescription = null,
-                            tint = DangerRed,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.block_this_domain),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // Whitelist action (only if not already whitelisted)
-            if (!isWhitelisted) {
-                Card(
-                    onClick = onAddToWhiteList,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.PlaylistAdd,
-                            contentDescription = null,
-                            tint = WhitelistAmber,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.log_action_whitelist),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                
-                // Wildcard Whitelist action
-                Card(
-                    onClick = onAddWildcardWhitelist,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.PlaylistAdd,
-                            contentDescription = null,
-                            tint = WhitelistAmber,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.log_wildcard_whitelist_domain),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // Firewall app toggle action
-            val isValidApp = entry.packageName.isNotBlank() &&
-                    entry.packageName != "android" &&
-                    !entry.packageName.startsWith("local.")
-            if (isValidApp) {
-                val isAppInFirewall = blockedFirewallPackages.contains(entry.packageName)
-                Card(
-                    onClick = { viewModel.toggleAppFirewall(entry.packageName) },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isAppInFirewall) Icons.Default.Shield else Icons.Default.Block,
-                            contentDescription = null,
-                            tint = if (isAppInFirewall) WhitelistAmber else DangerRed,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Column {
-                            Text(
-                                text = "${stringResource(R.string.firewall_title)}: ${stringResource(if (isAppInFirewall) R.string.log_action_unblock else R.string.log_action_block)}",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            if (entry.appName.isNotBlank()) {
-                                Text(
-                                    text = entry.appName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary
+                        detailRows.forEachIndexed { idx, (label, value) ->
+                            DetailRow(label, value)
+                            if (idx < detailRows.lastIndex) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                                 )
                             }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // Copy domain
-            Card(
-                onClick = onCopyDomain,
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        Icons.Default.ContentCopy,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.log_action_copy),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+            if (displayInfo.isDomainTarget) {
+                DomainAiAnalysisCard(
+                    domain = entry.domain,
+                    isBlocked = entry.isBlocked,
+                    isWhitelisted = isWhitelisted,
+                    onBlockDomain = onAddToCustomBlockRules,
+                    onWhitelistDomain = onAddToWhiteList
+                )
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            if (domainActions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                DetailActionGroup(
+                    title = stringResource(R.string.log_detail_section_domain),
+                    actions = domainActions
+                )
+            }
+
+            if (appActions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                DetailActionGroup(
+                    title = displayApp.ifBlank { stringResource(R.string.log_detail_section_app) },
+                    actions = appActions
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
         }
-    }
-}
-
-@Composable
-private fun DetailRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary
-        )
-        Spacer(modifier = Modifier.width(16.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onBackground
-        )
     }
 }

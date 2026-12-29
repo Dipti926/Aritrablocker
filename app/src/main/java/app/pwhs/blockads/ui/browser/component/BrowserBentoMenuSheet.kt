@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.component.AppModalBottomSheet
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,13 +70,14 @@ fun BrowserBentoMenuSheet(
     onCheckRuleUpdates: () -> Unit,
     onActivateElementPicker: () -> Unit = {},
     onNavigateToElementRules: () -> Unit = {},
+    onOpenDebugLogger: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!isVisible) return
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = Color(0xFF1E1724), // Dark Plum Background
@@ -216,6 +218,17 @@ fun BrowserBentoMenuSheet(
                 onClick = {
                     onDismiss()
                     onNavigateToElementRules()
+                }
+            )
+
+            // Row 7: HTTP & Scriptlet Debug Logger
+            BentoCtaButton(
+                title = stringResource(R.string.https_debug_logs_title),
+                subtitle = stringResource(R.string.https_debug_logs_subtitle),
+                icon = Icons.Default.BugReport,
+                onClick = {
+                    onDismiss()
+                    onOpenDebugLogger()
                 }
             )
 

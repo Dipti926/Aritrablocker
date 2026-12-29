@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.entities.WireGuardConfig
+import app.pwhs.blockads.utils.NetworkInfoHelper
 import app.pwhs.blockads.utils.SubnetDecomposer
 import app.pwhs.blockads.utils.WgConfigIssue
 import app.pwhs.blockads.utils.wgRoutingFromPeers
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import timber.log.Timber
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 
 sealed interface TunnelResult {
@@ -29,8 +31,14 @@ sealed interface TunnelResult {
 
 class VpnTunnelBuilder(
     private val vpnService: VpnService,
-    private val appPrefs: AppPreferences
+    private val appPrefs: AppPreferences,
+    private val hasIpv6Provider: () -> Boolean = { NetworkInfoHelper.hasRoutableIpv6(vpnService) },
+    private val hasLanFirewallRulesProvider: () -> Boolean = { false }
 ) {
+    /** Tracks whether the last established direct-mode TUN included IPv6 (::/0). Null in WireGuard mode. */
+    @Volatile
+    var lastDirectAllowIpv6: Boolean? = null
+        private set
 
     fun establish(whitelistedApps: Set<String>): TunnelResult {
         if (VpnService.prepare(vpnService) != null) {
@@ -92,7 +100,11 @@ class VpnTunnelBuilder(
 
             val builder = if (wgConfig != null) {
                 Timber.d("Establishing VPN in WireGuard mode")
+                lastDirectAllowIpv6 = null
                 val appName = vpnService.getString(R.string.app_name)
+                val preferredIp = runBlocking { appPrefs.preferredIPType.first() }
+                val wgHasIpv6Addr = wgConfig.interfaceConfig.address.any { it.substringBefore("/").contains(":") }
+                val allowWgIpv6 = preferredIp != AppPreferences.PREFERRED_IP_IPV4 && wgHasIpv6Addr
                 val b = vpnService.Builder()
                     .setSession("$appName WireGuard")
                     .setBlocking(false)
@@ -103,7 +115,9 @@ class VpnTunnelBuilder(
                     val ip = parts[0]
                     val prefix = parts.getOrNull(1)?.toIntOrNull()
                     if (ip.contains(":")) {
-                        b.addAddress(ip, prefix ?: 128)
+                        if (allowWgIpv6) {
+                            b.addAddress(ip, prefix ?: 128)
+                        }
                     } else {
                         b.addAddress(ip, prefix ?: 32)
                     }
@@ -119,25 +133,36 @@ class VpnTunnelBuilder(
                 resolvedWgConfigJson = wgConfig.copy(peers = routing.peers).toJson()
                 val excludeLan = runBlocking { appPrefs.excludeLan.first() }
                 for (route in routing.tunRoutes) {
-                    // The decomposed routes stand in for 0.0.0.0/0 and also work below API 33.
+                    // On API 33+, keep 0.0.0.0/0 so excludeRoute can leave overlapping WG ranges (e.g. 10.0.0.0/8) tunneled.
                     if (excludeLan && !route.isIpv6 && route.prefixLength == 0) {
-                        addIpv4Routes(b, excludeLan = true)
+                        if (routing.isFullTunnel && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            b.addRoute("0.0.0.0", 0)
+                        } else {
+                            addIpv4Routes(b, excludeLan = true)
+                        }
                     } else if (excludeLan && route.isIpv6 && route.prefixLength == 0) {
                         addIpv6Routes(b, excludeLan = true)
                     } else {
                         b.addRoute(route.address, route.prefixLength)
                     }
                 }
-                Timber.d("WireGuard routes=${routing.tunRoutes.size} fullTunnel=${routing.isFullTunnel}")
+                Timber.d("WireGuard routes=${routing.tunRoutes.size} fullTunnel=${routing.isFullTunnel} preferredIp=$preferredIp allowIpv6=$allowWgIpv6")
 
                 // Full tunnel only: excludeRoute overrides a matching addRoute, so in split mode it would untunnel a listed LAN range.
                 if (routing.isFullTunnel && excludeLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     try {
-                        b.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
-                        b.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
-                        b.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
+                        val wgAddrs = wgConfig.interfaceConfig.address.map { it.split("/")[0] }
+                        if (wgAddrs.none { it.startsWith("10.") }) {
+                            b.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
+                        }
+                        if (wgAddrs.none { addr -> (16..31).any { addr.startsWith("172.$it.") } }) {
+                            b.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
+                        }
+                        if (wgAddrs.none { it.startsWith("192.168.") }) {
+                            b.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
+                        }
                         b.excludeRoute(IpPrefix(InetAddress.getByName("169.254.0.0"), 16))
-                        b.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
+                        // Do NOT exclude fc00::/7 because fd00::1 (our synthetic DNS) is within fc00::/7
                         b.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
                         Timber.d("LAN excluded from WireGuard VPN routes")
                     } catch (e: Exception) {
@@ -148,16 +173,31 @@ class VpnTunnelBuilder(
                 b.addAddress("100.64.100.2", 32)
                 b.addDnsServer("100.64.100.1")
                 b.addRoute("100.64.100.1", 32)
-                b.addAddress("fd00::2", 128)
-                b.addDnsServer("fd00::1")
-                b.addRoute("fd00::1", 128)
+                if (allowWgIpv6) {
+                    b.addAddress("fd00::2", 128)
+                    b.addDnsServer("fd00::1")
+                    b.addRoute("fd00::1", 128)
+                }
                 b
             } else {
-                val excludeLan = runBlocking { appPrefs.excludeLan.first() }
+                val tailscaleEnabled = runBlocking {
+                    runCatching { appPrefs.tailscale.isEnabledSnapshot() }.getOrDefault(false)
+                }
+                val excludeLanPref = runBlocking { appPrefs.excludeLan.first() }
+                val hasLanFirewallRules = hasLanFirewallRulesProvider()
+                // When Tailscale or per-app LAN firewall blocking is enabled, LAN packets must
+                // enter the Go tunnel so rules can be enforced; allowed LAN traffic is still
+                // dialed directly via protected sockets inside Go's FullTunnel handler.
+                val excludeLan = excludeLanPref && !tailscaleEnabled && !hasLanFirewallRules
                 val preferredIp = runBlocking { appPrefs.preferredIPType.first() }
-                val allowIpv6 = preferredIp != AppPreferences.PREFERRED_IP_IPV4
+                val allowIpv6 = when (preferredIp) {
+                    AppPreferences.PREFERRED_IP_IPV4 -> false
+                    AppPreferences.PREFERRED_IP_IPV6 -> true
+                    else -> hasIpv6Provider()
+                }
                 val allowIpv4 = preferredIp != AppPreferences.PREFERRED_IP_IPV6
-                Timber.d("Establishing VPN in direct mode (fullTunnel=true, excludeLan=$excludeLan, preferredIp=$preferredIp)")
+                lastDirectAllowIpv6 = allowIpv6
+                Timber.d("Establishing VPN in direct mode (fullTunnel=true, excludeLan=$excludeLan, excludeLanPref=$excludeLanPref, tailscale=$tailscaleEnabled, preferredIp=$preferredIp, allowIpv6=$allowIpv6)")
                 val appName = vpnService.getString(R.string.app_name)
                 val b = vpnService.Builder()
                     .setSession(if (isSs) "$appName Outline" else appName)
@@ -186,7 +226,7 @@ class VpnTunnelBuilder(
                             b.excludeRoute(IpPrefix(InetAddress.getByName("169.254.0.0"), 16))
                         }
                         if (allowIpv6) {
-                            b.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
+                            // Do NOT exclude fc00::/7 because fd00::1 (our synthetic DNS) is within fc00::/7
                             b.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
                         }
                         Timber.d("LAN excluded from direct mode VPN routes")
@@ -219,7 +259,8 @@ class VpnTunnelBuilder(
                 b
             }
 
-            for (appPackage in whitelistedApps) {
+            val allExcludedApps = (whitelistedApps + vpnService.packageName)
+            for (appPackage in allExcludedApps) {
                 try {
                     builder.addDisallowedApplication(appPackage)
                     Timber.d("Excluded from VPN: $appPackage")
@@ -287,7 +328,7 @@ class VpnTunnelBuilder(
                     ?: addresses.firstOrNull()
 
                 if (resolved != null) {
-                    val resolvedEndpoint = "${resolved.hostAddress}:$port"
+                    val resolvedEndpoint = formatEndpoint(resolved, port)
                     Timber.d("WireGuard: resolved endpoint $endpoint -> $resolvedEndpoint")
                     peer.copy(endpoint = resolvedEndpoint)
                 } else {
@@ -301,6 +342,15 @@ class VpnTunnelBuilder(
         }
 
         return config.copy(peers = resolvedPeers)
+    }
+
+    internal fun formatEndpoint(resolved: InetAddress, port: String): String {
+        val hostAddr = resolved.hostAddress
+        return if (resolved is Inet6Address || hostAddr?.contains(":") == true) {
+            "[$hostAddr]:$port"
+        } else {
+            "$hostAddr:$port"
+        }
     }
 
     private fun addIpv4Routes(builder: VpnService.Builder, excludeLan: Boolean) {

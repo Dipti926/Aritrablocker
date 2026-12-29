@@ -2,7 +2,9 @@ package app.pwhs.blockads.ui.dnsprovider
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -30,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.DnsProviders
+import app.pwhs.blockads.ui.component.LocalFloatingBottomBarPadding
 import app.pwhs.blockads.ui.dnsprovider.component.ActiveDnsHeroCard
 import app.pwhs.blockads.ui.dnsprovider.component.CategoryHeader
 import app.pwhs.blockads.ui.dnsprovider.component.CustomDnsBottomSheet
@@ -48,6 +51,8 @@ import org.koin.androidx.compose.koinViewModel
 fun DnsProviderScreen(
     modifier: Modifier = Modifier,
     viewModel: DnsProviderViewModel = koinViewModel(),
+    showBackButton: Boolean = true,
+    isEmbeddedInPane: Boolean = false,
     onNavigateBack: () -> Unit = {}
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -76,18 +81,22 @@ fun DnsProviderScreen(
 
     Scaffold(
         modifier = modifier,
+        contentWindowInsets = if (!isEmbeddedInPane) androidx.compose.material3.ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.dns_provider_title)) },
+                windowInsets = if (!isEmbeddedInPane) TopAppBarDefaults.windowInsets else WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
+                    if (showBackButton) {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back"
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -110,6 +119,7 @@ fun DnsProviderScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(bottom = 16.dp + LocalFloatingBottomBarPadding.current),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
@@ -121,6 +131,7 @@ fun DnsProviderScreen(
                     protocol = state.activeProtocol,
                     endpoint = state.activeEndpoint,
                     fallbackDns = state.fallbackDns,
+                    providerIconRes = state.activeProviderIconRes,
                     onEditFallback = { viewModel.onIntent(DnsProviderUiIntent.OpenFallbackSheet) },
                     onTestDnsLeak = {
                         leakViewModel.onIntent(app.pwhs.blockads.ui.dnsprovider.leak.DnsLeakTestUiIntent.StartTest)
@@ -162,6 +173,10 @@ fun DnsProviderScreen(
                         currentProtocol = state.activeProtocol,
                         currentEndpoint = state.customDnsDisplay,
                         currentRelayUrl = state.odohRelayUrl,
+                        detectedBrandIconRes = if (state.isCustomDns) state.activeProviderIconRes else null,
+                        detectedBrandName = if (state.isCustomDns) {
+                            state.activeProviderName.takeIf { it != "Custom DNS" }
+                        } else null,
                         onConfigure = { viewModel.onIntent(DnsProviderUiIntent.OpenCustomSheet) }
                     )
                 }

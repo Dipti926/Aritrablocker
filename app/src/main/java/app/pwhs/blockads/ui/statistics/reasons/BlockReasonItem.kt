@@ -17,10 +17,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.LocalFireDepartment
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -68,20 +68,24 @@ fun BlockReasonItem(
     )
 
     val (icon, iconColor) = when (stat.category) {
-        "SECURITY" -> Icons.Default.Security to SecurityOrange
+        "AI_SHIELD" -> Icons.Default.AutoAwesome to Color(0xFF7C3AED)
         "FIREWALL" -> Icons.Default.LocalFireDepartment to DangerRed
         "CUSTOM" -> Icons.Default.Tune to WhitelistAmber
         "DNS" -> Icons.Default.Dns to UpstreamDnsPurple
         else -> Icons.Default.FilterList to AccentBlue
     }
 
-    val displayName = when (stat.category) {
-        "CUSTOM" -> stringResource(R.string.stats_block_reason_custom)
-        "FIREWALL" -> stringResource(R.string.stats_block_reason_firewall)
-        "SECURITY" -> stringResource(R.string.stats_block_reason_security)
-        "DNS" -> stringResource(R.string.stats_block_reason_upstream)
-        "AD" -> stringResource(R.string.stats_block_reason_filter_list)
-        else -> stat.displayName
+    val displayName = if (stat.filterId != null) {
+        stat.displayName.ifBlank { stringResource(R.string.stats_block_reason_filter_list) }
+    } else {
+        when (stat.category) {
+            "CUSTOM" -> stringResource(R.string.stats_block_reason_custom)
+            "FIREWALL" -> stringResource(R.string.stats_block_reason_firewall)
+            "AI_SHIELD" -> stringResource(R.string.block_reason_ai_shield)
+            "DNS" -> stringResource(R.string.stats_block_reason_upstream)
+            "AD", "SECURITY" -> stringResource(R.string.stats_block_reason_filter_list)
+            else -> stat.displayName
+        }
     }
 
     val itemModifier = if (onClick != null) {

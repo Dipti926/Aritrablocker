@@ -23,9 +23,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -51,7 +50,7 @@ fun FirewallAppItem(
     onConfigure: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isBlocked = rule?.isEnabled == true
+    val isBlocked = rule?.let { it.isEnabled && it.hasBlockingNetwork() } == true
     val targetBgColor = if (isBlocked) {
         MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
     } else {
@@ -110,14 +109,16 @@ fun FirewallAppItem(
                 )
 
                 if (isBlocked) {
-                    val statusParts = mutableListOf<String>()
-                    if (rule.blockWifi) statusParts.add(stringResource(R.string.firewall_network_wifi))
-                    if (rule.blockMobileData) statusParts.add(stringResource(R.string.firewall_network_mobile))
-                    val networkText = if (statusParts.size == 2) {
-                        stringResource(R.string.firewall_network_all)
-                    } else {
-                        statusParts.joinToString()
-                    }
+                    val networkText = buildList {
+                        if (rule.blockWifi && rule.blockMobileData) {
+                            add(stringResource(R.string.firewall_network_all))
+                        } else {
+                            if (rule.blockWifi) add(stringResource(R.string.firewall_network_wifi))
+                            if (rule.blockMobileData) add(stringResource(R.string.firewall_network_mobile))
+                            if (rule.blockRoaming) add(stringResource(R.string.firewall_network_roaming))
+                        }
+                        if (rule.blockLan) add(stringResource(R.string.firewall_network_lan))
+                    }.joinToString()
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -169,14 +170,11 @@ fun FirewallAppItem(
             }
 
             // Quick Toggle Switch
-            Switch(
+            LiquidGlassSwitch(
                 checked = isBlocked,
                 onCheckedChange = { onToggle() },
                 modifier = Modifier.scale(0.85f),
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = MaterialTheme.colorScheme.error
-                )
+                checkedTrackColor = MaterialTheme.colorScheme.error,
             )
         }
     }

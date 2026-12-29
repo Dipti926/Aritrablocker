@@ -14,6 +14,7 @@ import app.pwhs.blockads.data.dao.DnsLogDao
 import app.pwhs.blockads.data.dao.FirewallRuleDao
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.repository.FilterListRepository
+import app.pwhs.blockads.service.vpn.PrivateDnsMonitor
 import app.pwhs.blockads.service.vpn.StartupConfig
 import app.pwhs.blockads.service.vpn.TunnelResult
 import app.pwhs.blockads.service.vpn.VpnConnectionSupervisor
@@ -28,13 +29,15 @@ import app.pwhs.blockads.utils.AppNameResolver
 import app.pwhs.blockads.utils.BatteryMonitor
 import app.pwhs.blockads.utils.VpnUtils
 import app.pwhs.blockads.utils.startOfDayMillis
-import app.pwhs.blockads.widget.AdBlockWidgetProvider
+import app.pwhs.blockads.service.SystemUiSyncHelper
 import app.pwhs.blockads.worker.VpnResumeWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import java.util.concurrent.TimeUnit
@@ -90,9 +93,13 @@ class AdBlockVpnService : VpnService() {
         fun stop(context: Context) {
             context.startService(Intent(context, AdBlockVpnService::class.java).apply { action = ACTION_STOP })
         }
+
+        var activeTunnelAdapter: GoTunnelAdapter? = null
+            internal set
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var ipv6ReconcileJob: kotlinx.coroutines.Job? = null
     private lateinit var filterRepo: FilterListRepository
     private lateinit var appPrefs: AppPreferences
     private lateinit var dnsLogDao: DnsLogDao
@@ -105,8 +112,10 @@ class AdBlockVpnService : VpnService() {
     private lateinit var engineCoordinator: VpnEngineCoordinator
     private lateinit var firewallRuleDao: FirewallRuleDao
     private lateinit var configDao: ConfigDao
+    private lateinit var customDnsRuleDao: app.pwhs.blockads.data.dao.CustomDnsRuleDao
     private lateinit var appNameResolver: AppNameResolver
     private lateinit var session: VpnSessionController
+    private lateinit var privateDnsMonitor: PrivateDnsMonitor
     private lateinit var geoIpManager: app.pwhs.blockads.data.geoip.GeoIpManager
 
     val connectingPhase: String get() = if (::session.isInitialized) session.connectingPhase else ""
@@ -135,13 +144,20 @@ class AdBlockVpnService : VpnService() {
         dnsLogDao = koin.get()
         firewallRuleDao = koin.get()
         configDao = koin.get()
+        customDnsRuleDao = koin.get()
         geoIpManager = koin.get()
 
         appNameResolver = AppNameResolver(this)
         batteryMonitor = BatteryMonitor(this)
         notificationHelper = NotificationHelper(this, appPrefs)
         vpnNotificationManager = VpnNotificationManager(applicationContext)
-        tunnelBuilder = VpnTunnelBuilder(this, appPrefs)
+        tunnelBuilder = VpnTunnelBuilder(
+            vpnService = this,
+            appPrefs = appPrefs,
+            hasLanFirewallRulesProvider = {
+                ::session.isInitialized && session.firewallManager?.getLanBlockedPackages()?.isNotEmpty() == true
+            }
+        )
         engineCoordinator = VpnEngineCoordinator(this, appPrefs, filterRepo, firewallRuleDao)
 
         goTunnelAdapter = GoTunnelAdapter(
@@ -153,6 +169,7 @@ class AdBlockVpnService : VpnService() {
             firewallManagerProvider = { session.firewallManager },
             recordLogProvider = { isRecordDnsLogsEnabled },
         )
+        activeTunnelAdapter = goTunnelAdapter
 
         connectionSupervisor = VpnConnectionSupervisor(
             context = this,
@@ -165,16 +182,26 @@ class AdBlockVpnService : VpnService() {
             isEngineRunning = { goTunnelAdapter.isEngineRunning() },
             onTearDownForRestart = { session.tearDownForRestart() },
             onStartVpn = { session.startFromSupervisor() },
-            onPhaseChanged = { phase -> session.connectingPhase = phase },
+            onPhaseChanged = { phase ->
+                session.connectingPhase = phase
+                status.phase.value = phase
+            },
             onRefreshStats = {
                 session.todayBlockedCount = dnsLogDao.getBlockedCountSinceSync(startOfDayMillis())
             },
             onUpdateNotification = { updateNotification() },
+            blockedCountFlowProvider = { dnsLogDao.getBlockedCountSince(startOfDayMillis()) },
+            onBlockedCountUpdated = { count -> session.todayBlockedCount = count },
             onLinkPropertiesChanged = { linkProperties ->
-                updatePrivateDnsState(linkProperties)
+                if (::privateDnsMonitor.isInitialized) {
+                    privateDnsMonitor.refresh(linkProperties)
+                } else {
+                    updatePrivateDnsState(linkProperties)
+                }
                 serviceScope.launch {
                     engineCoordinator.handleLinkPropertiesChanged(goTunnelAdapter, linkProperties)
                 }
+                scheduleIpv6RouteReconcile()
             },
             onPhysicalNetworkLostChanged = { lost -> session.onPhysicalNetworkLostChanged(lost) },
             onNetworkActiveChanged = { _ ->
@@ -207,6 +234,13 @@ class AdBlockVpnService : VpnService() {
             nextMilestoneThreshold = notificationHelper::nextMilestoneThreshold,
             establishTunnel = tunnelBuilder::establish,
         )
+        privateDnsMonitor = PrivateDnsMonitor(
+            context = this,
+            status = status,
+            isVpnRunning = { isRunning },
+            onPrivateDnsCleared = { session.restart() },
+        )
+        privateDnsMonitor.start()
         connectionSupervisor.initializeNetworkMonitor()
 
         serviceScope.launch {
@@ -233,8 +267,10 @@ class AdBlockVpnService : VpnService() {
         serviceScope.launch {
             kotlinx.coroutines.flow.combine(
                 appPrefs.useSystemDnsOnTrustedEnabled,
-                appPrefs.trustedSsids
-            ) { enabled, ssids -> enabled to ssids }
+                appPrefs.trustedSsids,
+                TrustedNetworkManager.wifiInfoFlow
+            ) { enabled, ssids, wifiInfo -> Triple(enabled, ssids, wifiInfo) }
+                .distinctUntilChanged()
                 .collect {
                     if (isRunning && ::goTunnelAdapter.isInitialized) {
                         engineCoordinator.reloadDns(goTunnelAdapter)
@@ -242,10 +278,49 @@ class AdBlockVpnService : VpnService() {
                 }
         }
         serviceScope.launch {
-            configDao.getActiveFlow().collect { activeConfig ->
+            kotlinx.coroutines.flow.combine(
+                configDao.getActiveFlow(),
+                customDnsRuleDao.getAllFlow(),
+                appPrefs.firewallEnabled,
+                firewallRuleDao.getAll()
+            ) { activeConfig, customRules, firewallEnabled, firewallRules ->
+                Triple(activeConfig, customRules, firewallEnabled to firewallRules)
+            }.collect { (activeConfig, customRules, firewallPair) ->
                 if (::goTunnelAdapter.isInitialized) {
-                    val count = goTunnelAdapter.setRulesetConfig(activeConfig?.content ?: "")
-                    Timber.d("Active ruleset config updated in Go engine: %s (%d rules)", activeConfig?.name, count)
+                    val (fwEnabled, fwRules) = firewallPair
+                    val lanFirewallLines = LanFirewallRuleBuilder.buildRulesetLines(
+                        context = this@AdBlockVpnService,
+                        firewallEnabled = fwEnabled,
+                        rules = fwRules
+                    )
+                    val userRuleLines = customRules
+                        .filter {
+                            it.isEnabled &&
+                                it.ruleType != app.pwhs.blockads.data.entities.RuleType.COMMENT &&
+                                it.packageName.isBlank() &&
+                                it.rule.contains(',')
+                        }
+                        .map { it.rule.trim() }
+                    val localLines = lanFirewallLines + userRuleLines
+                    val merged = buildString {
+                        if (localLines.isNotEmpty()) {
+                            appendLine("[filter_local]")
+                            localLines.forEach { appendLine(it) }
+                            appendLine()
+                        }
+                        val base = activeConfig?.content.orEmpty()
+                        if (base.isNotBlank()) {
+                            append(base)
+                        }
+                    }
+                    val count = goTunnelAdapter.setRulesetConfig(merged)
+                    Timber.d(
+                        "Active ruleset config updated in Go engine: %s + %d LAN firewall + %d user rules (%d total)",
+                        activeConfig?.name,
+                        lanFirewallLines.size,
+                        userRuleLines.size,
+                        count
+                    )
                 }
             }
         }
@@ -263,6 +338,9 @@ class AdBlockVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val startedFromBoot = intent?.getBooleanExtra(EXTRA_STARTED_FROM_BOOT, false) ?: false
+        Timber.i(
+            "VPN onStartCommand: action=${intent?.action ?: "null (system restart)"}, flags=$flags, startId=$startId, fromBoot=$startedFromBoot"
+        )
         return when (intent?.action) {
             ACTION_STOP -> { isPaused = false; session.stop(); START_NOT_STICKY }
             ACTION_PAUSE_1H -> { pauseVpn(); START_NOT_STICKY }
@@ -291,6 +369,14 @@ class AdBlockVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        Timber.w("VPN service onDestroy called (state=${status.state.value})")
+        if (::privateDnsMonitor.isInitialized) {
+            privateDnsMonitor.stop()
+        }
+        if (::engineCoordinator.isInitialized) {
+            engineCoordinator.stopTailscaleMonitor()
+        }
+        activeTunnelAdapter = null
         socketProtector = null
         tunnelSocketProtector = null
         session.onDestroy()
@@ -317,7 +403,7 @@ class AdBlockVpnService : VpnService() {
         if (status.state.value == VpnState.STOPPED) return
         val notification = buildCurrentNotification()
         vpnNotificationManager.updateNotification(notification)
-        AdBlockWidgetProvider.sendUpdateBroadcast(this)
+        SystemUiSyncHelper.syncAll(this)
     }
 
     private val sessionHost = object : VpnSessionHost {
@@ -340,19 +426,23 @@ class AdBlockVpnService : VpnService() {
         override fun stopSelf() = this@AdBlockVpnService.stopSelf()
 
         override fun refreshPrivateDnsState() {
-            runCatching {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                updatePrivateDnsState(cm.activeNetwork?.let { cm.getLinkProperties(it) })
+            if (::privateDnsMonitor.isInitialized) {
+                privateDnsMonitor.refresh()
+            } else {
+                runCatching {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    updatePrivateDnsState(cm.activeNetwork?.let { cm.getLinkProperties(it) })
+                }
             }
         }
 
-        override fun broadcastWidgetUpdate() = AdBlockWidgetProvider.sendUpdateBroadcast(this@AdBlockVpnService)
+        override fun broadcastWidgetUpdate() = SystemUiSyncHelper.syncAll(this@AdBlockVpnService)
         override fun logBatteryStatus() = batteryMonitor.logBatteryStatus()
 
         override fun scheduleStopFinalization(onFinalized: () -> Unit) =
             VpnUtils.scheduleStopFinalization(applicationContext, onFinalized)
 
-        override fun onFullyStopped() = AdBlockWidgetProvider.sendUpdateBroadcast(applicationContext)
+        override fun onFullyStopped() = SystemUiSyncHelper.syncAll(applicationContext)
     }
 
     private val sessionEngine = object : VpnSessionEngine {
@@ -385,6 +475,23 @@ class AdBlockVpnService : VpnService() {
         )
 
         override fun stop() = goTunnelAdapter.stop()
+    }
+
+    private fun scheduleIpv6RouteReconcile() {
+        if (!isRunning || !::tunnelBuilder.isInitialized) return
+        val currentTunIpv6 = tunnelBuilder.lastDirectAllowIpv6 ?: return
+        ipv6ReconcileJob?.cancel()
+        ipv6ReconcileJob = serviceScope.launch {
+            // Wait for DHCP/SLAAC to settle on the new network before rebuilding TUN.
+            kotlinx.coroutines.delay(1500L)
+            if (!isRunning) return@launch
+            if (appPrefs.preferredIPType.first() != AppPreferences.PREFERRED_IP_AUTO) return@launch
+            val nowHasIpv6 = app.pwhs.blockads.utils.NetworkInfoHelper.hasRoutableIpv6(this@AdBlockVpnService)
+            if (tunnelBuilder.lastDirectAllowIpv6 == currentTunIpv6 && currentTunIpv6 != nowHasIpv6) {
+                Timber.d("Physical network IPv6 changed ($currentTunIpv6 -> $nowHasIpv6); restarting VPN to reconcile TUN routes")
+                session.restart()
+            }
+        }
     }
 
     fun protectSocket(fd: Int): Boolean {

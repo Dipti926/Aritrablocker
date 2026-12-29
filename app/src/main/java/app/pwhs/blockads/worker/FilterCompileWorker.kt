@@ -14,10 +14,12 @@ import app.pwhs.blockads.data.dao.FilterListDao
 import app.pwhs.blockads.data.entities.FilterList
 import app.pwhs.blockads.data.repository.FilterListRepository
 import app.pwhs.blockads.service.ServiceController
+import app.pwhs.blockads.utils.FileAtomicReplace
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import timber.log.Timber
@@ -67,9 +69,15 @@ class FilterCompileWorker(
         val existingId = inputData.getLong(KEY_FILTER_ID, -1L)
 
         val remoteFilterDir = File(applicationContext.filesDir, REMOTE_FILTERS_DIR).apply { mkdirs() }
-        val tempFile = File(applicationContext.cacheDir, "worker_compile_${System.currentTimeMillis()}.txt")
-        val tempTrie = File(applicationContext.cacheDir, "worker_compile_${System.currentTimeMillis()}.trie")
-        val tempBloom = File(applicationContext.cacheDir, "worker_compile_${System.currentTimeMillis()}.bloom")
+        val ts = System.currentTimeMillis()
+        val tempFile = File(applicationContext.cacheDir, "worker_compile_$ts.txt")
+        val tempBase = File(applicationContext.cacheDir, "worker_compile_$ts")
+        val tempTrie = File("${tempBase.absolutePath}.trie")
+        val tempBloom = File("${tempBase.absolutePath}.bloom")
+        val tempCss = File("${tempBase.absolutePath}.css")
+        val tempScriptlets = File("${tempBase.absolutePath}.scriptlets")
+        val tempModules = File("${tempBase.absolutePath}.modules.json")
+        val tempIps = File("${tempBase.absolutePath}.ips")
 
         try {
             showProgressNotification(name)
@@ -105,6 +113,9 @@ class FilterCompileWorker(
                 return Result.failure()
             }
 
+            val hasCss = tempCss.exists() && tempCss.length() > 0
+            val hasScriptlets = tempScriptlets.exists() && tempScriptlets.length() > 0
+
             // DB insert or update
             val filterId = if (existingId > 0) {
                 // Update existing filter (placeholder or recompile)
@@ -116,6 +127,8 @@ class FilterCompileWorker(
                         description = "Custom filter: ${existing.name}",
                         bloomUrl = "local://$existingId.bloom",
                         trieUrl = "local://$existingId.trie",
+                        cssUrl = if (hasCss) "local://$existingId.css" else existing.cssUrl,
+                        scriptletsUrl = if (hasScriptlets) "local://$existingId.scriptlets" else existing.scriptletsUrl,
                         lastUpdated = System.currentTimeMillis()
                     )
                     filterListDao.update(updated)
@@ -135,6 +148,7 @@ class FilterCompileWorker(
                     bloomUrl = "",
                     trieUrl = "",
                     cssUrl = "",
+                    scriptletsUrl = "",
                     originalUrl = url,
                     lastUpdated = System.currentTimeMillis()
                 )
@@ -142,14 +156,28 @@ class FilterCompileWorker(
                 filterListDao.update(entity.copy(
                     id = id,
                     bloomUrl = "local://$id.bloom",
-                    trieUrl = "local://$id.trie"
+                    trieUrl = "local://$id.trie",
+                    cssUrl = if (hasCss) "local://$id.css" else "",
+                    scriptletsUrl = if (hasScriptlets) "local://$id.scriptlets" else ""
                 ))
                 id
             }
 
-            // Move compiled files to final location
-            File(remoteFilterDir, "$filterId.trie").let { tempTrie.copyTo(it, overwrite = true) }
-            File(remoteFilterDir, "$filterId.bloom").let { tempBloom.copyTo(it, overwrite = true) }
+            // Move compiled files atomically so live mmap readers never see truncated files
+            FileAtomicReplace.atomicCopy(tempTrie, File(remoteFilterDir, "$filterId.trie"))
+            FileAtomicReplace.atomicCopy(tempBloom, File(remoteFilterDir, "$filterId.bloom"))
+            if (hasCss) {
+                FileAtomicReplace.atomicCopy(tempCss, File(remoteFilterDir, "$filterId.css"))
+            }
+            if (hasScriptlets) {
+                FileAtomicReplace.atomicCopy(tempScriptlets, File(remoteFilterDir, "$filterId.scriptlets"))
+            }
+            if (tempModules.exists() && tempModules.length() > 0) {
+                FileAtomicReplace.atomicCopy(tempModules, File(remoteFilterDir, "$filterId.modules.json"))
+            }
+            if (tempIps.exists() && tempIps.length() > 0) {
+                FileAtomicReplace.atomicCopy(tempIps, File(remoteFilterDir, "$filterId.ips"))
+            }
 
             // Reload engine
             filterRepo.loadAllEnabledFilters()
@@ -162,6 +190,8 @@ class FilterCompileWorker(
                 KEY_RESULT_RULE_COUNT to ruleCount,
                 KEY_RESULT_FILTER_ID to filterId
             ))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Timber.e(e, "FilterCompileWorker failed")
             showResultNotification(name, false, e.message ?: "Compilation failed")
@@ -178,6 +208,9 @@ class FilterCompileWorker(
             tempFile.delete()
             tempTrie.delete()
             tempBloom.delete()
+            tempCss.delete()
+            tempScriptlets.delete()
+            tempModules.delete()
         }
     }
 
@@ -186,7 +219,7 @@ class FilterCompileWorker(
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setContentTitle(applicationContext.getString(R.string.filter_compile_progress_title))
             .setContentText(filterName)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notif_shield_connecting)
             .setOngoing(true)
             .setProgress(0, 0, true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -204,7 +237,7 @@ class FilterCompileWorker(
                 else applicationContext.getString(R.string.filter_compile_failed_title)
             )
             .setContentText("$filterName: $message")
-            .setSmallIcon(if (success) R.drawable.ic_check else R.drawable.ic_error)
+            .setSmallIcon(if (success) R.drawable.ic_notif_shield_active else R.drawable.ic_notif_shield_error)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()

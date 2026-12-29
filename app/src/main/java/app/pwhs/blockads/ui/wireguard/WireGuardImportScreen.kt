@@ -1,5 +1,7 @@
 package app.pwhs.blockads.ui.wireguard
 
+import app.pwhs.blockads.ui.component.CountryFlag
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -33,6 +35,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FabPosition
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,9 +43,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -62,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.WireGuardProfile
 import app.pwhs.blockads.data.geoip.GeoIpLookup
+import app.pwhs.blockads.ui.component.rememberIsExpandedLayout
 import app.pwhs.blockads.ui.wireguard.component.EmptyState
 import app.pwhs.blockads.ui.wireguard.component.ProfileRow
 import app.pwhs.blockads.ui.wireguard.component.SettingToggleCard
@@ -129,8 +132,11 @@ fun WireGuardImportScreen(
         }
     }
 
+    val isExpandedLayout = rememberIsExpandedLayout()
+
     Scaffold(
         modifier = modifier,
+        floatingActionButtonPosition = if (isExpandedLayout) FabPosition.Start else FabPosition.End,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.wireguard_import_title)) },
@@ -274,7 +280,6 @@ private fun WireGuardToggleCard(
             WireGuardGeoIpHelper.getCountryCodeFast(endpoint, activeProfile.name)
         } else null
     }
-    val flagEmoji = countryCode?.let { GeoIpLookup.countryCodeToEmoji(it) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -310,15 +315,23 @@ private fun WireGuardToggleCard(
                 )
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(
-                        text = if (isWgActive && activeProfile != null) {
-                            if (flagEmoji != null) "$flagEmoji ${activeProfile.name}" else activeProfile.name
-                        } else {
-                            stringResource(R.string.wireguard_import_title)
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isWgActive && activeProfile != null && !countryCode.isNullOrBlank()) {
+                            CountryFlag(countryCode = countryCode, size = 20.dp)
+                        }
+                        Text(
+                            text = if (isWgActive && activeProfile != null) {
+                                activeProfile.name
+                            } else {
+                                stringResource(R.string.wireguard_import_title)
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text(
                         text = if (isWgActive) {
                             stringResource(R.string.wireguard_connect)
@@ -334,13 +347,9 @@ private fun WireGuardToggleCard(
                     )
                 }
             }
-            Switch(
+            LiquidGlassSwitch(
                 checked = isWgActive,
                 onCheckedChange = { onToggle() },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.primary,
-                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer,
-                ),
             )
         }
     }

@@ -20,6 +20,10 @@ func (e *Engine) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 // the logged app name (full-tunnel passes the UID-resolved package here so
 // DNS is attributed to the real app instead of the root-mode "RootProxy").
 func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) {
+	e.serveDNSWithUID(w, r, appOverride, -1)
+}
+
+func (e *Engine) serveDNSWithUID(w dns.ResponseWriter, r *dns.Msg, appOverride string, uid int64) {
 	startTime := time.Now()
 	if len(r.Question) == 0 {
 		return
@@ -29,12 +33,32 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 	domain = strings.TrimSuffix(domain, ".")
 	queryType := r.Question[0].Qtype
 
+	// Local asset host: synthesize a response with a routable IP from
+	// the RFC 5737 / RFC 3849 documentation range so the browser can SYN
+	// to it and have the packet enter our TUN (must run before Preferred
+	// IP Type filtering so local.pwhs.app always resolves).
+	if domain == LocalAssetHost {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if queryType == dns.TypeA {
+			rr, _ := dns.NewRR(fmt.Sprintf("%s 300 IN A %s", r.Question[0].Name, localAssetSynthIP.String()))
+			m.Answer = append(m.Answer, rr)
+		} else if queryType == dns.TypeAAAA {
+			rr, _ := dns.NewRR(fmt.Sprintf("%s 300 IN AAAA %s", r.Question[0].Name, localAssetSynthIPv6.String()))
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+		e.totalQueries.Add(1)
+		return
+	}
+
 	// Preferred IP Type filtering:
 	// - "auto" (default): do nothing, resolve both IPv4 (A) and IPv6 (AAAA).
 	// - "ipv4": suppress AAAA queries so clients fall back to IPv4 (A records).
-	// - "ipv6": suppress A queries so clients fall back to IPv6 (AAAA records).
+	// - "ipv6": suppress A queries ONLY when the domain actually has an AAAA record,
+	//           so IPv4-only domains (e.g. vnexpress.net) still resolve via IPv4.
 	pref := e.getPreferredIPType()
-	if (pref == "ipv4" && queryType == dns.TypeAAAA) || (pref == "ipv6" && queryType == dns.TypeA) {
+	if pref == "ipv4" && queryType == dns.TypeAAAA {
 		m := new(dns.Msg)
 		m.SetReply(r)
 		m.Rcode = dns.RcodeSuccess
@@ -43,21 +67,44 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 		return
 	}
 
-	// Local asset host: synthesize a response with a routable IP from
-	// the RFC 5737 documentation range so the browser can SYN to it
-	// and have the packet enter our TUN.
-	if domain == LocalAssetHost {
+	// Tailscale MagicDNS: resolve local Tailnet machine names directly with 0ms latency.
+	if ip := e.resolveTailscaleMagicDNS(domain); ip != nil {
 		m := new(dns.Msg)
 		m.SetReply(r)
-		if queryType == dns.TypeA {
-			rr, _ := dns.NewRR(fmt.Sprintf("%s 300 IN A %s", r.Question[0].Name, localAssetSynthIP.String()))
+		m.Rcode = dns.RcodeSuccess
+		if queryType == dns.TypeA && ip.To4() != nil {
+			rr, _ := dns.NewRR(fmt.Sprintf("%s 300 IN A %s", r.Question[0].Name, ip.String()))
 			m.Answer = append(m.Answer, rr)
-		} else if queryType == dns.TypeAAAA {
-			// No IPv6 for local asset host; return empty NOERROR
+		} else if queryType == dns.TypeAAAA && ip.To4() == nil {
+			rr, _ := dns.NewRR(fmt.Sprintf("%s 300 IN AAAA %s", r.Question[0].Name, ip.String()))
+			m.Answer = append(m.Answer, rr)
 		}
 		_ = w.WriteMsg(m)
 		e.totalQueries.Add(1)
+		e.notifyLog(domain, false, queryType, time.Since(startTime).Milliseconds(), appOverride, ip.String(), "tailscale_magicdns")
 		return
+	}
+
+	// Tailscale Split-DNS: resolve matching zones via Tailnet resolvers before ad-blocking.
+	if !strings.HasPrefix(appOverride, "Tailscale") {
+		if rawReq, packErr := r.Pack(); packErr == nil {
+			if tsResp, tsHandled, tsErr := e.resolveViaTailscaleDNS(domain, rawReq, true); tsHandled && tsErr == nil && len(tsResp) > 0 {
+				var respMsg dns.Msg
+				if respMsg.Unpack(tsResp) == nil {
+					respMsg.Id = r.Id
+					_ = w.WriteMsg(&respMsg)
+					e.totalQueries.Add(1)
+					resolvedIP := ""
+					if e.logCallback != nil {
+						resolvedIP = extractResolvedIPs(&respMsg)
+					}
+					e.notifyLog(domain, false, queryType, time.Since(startTime).Milliseconds(), appOverride, resolvedIP, "tailscale_split_dns")
+					return
+				}
+			} else if tsHandled && tsErr != nil {
+				logf("[Tailscale/DNS] Standalone split DNS failed for %s (%v), falling back", domain, tsErr)
+			}
+		}
 	}
 
 	appName := "RootProxy"
@@ -130,6 +177,18 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 		}
 	}
 
+	// 0.5. Per-App Custom Rules Override
+	if e.appDomainChecker != nil && appName != "" && appName != "RootProxy" {
+		appOverride := e.appDomainChecker.CheckAppRule(domain, appName)
+		if appOverride == 0 {
+			e.standaloneForward(w, r, appName, startTime)
+			return
+		} else if appOverride == 1 {
+			e.standaloneBlock(w, r, "custom_app_rule", appName, startTime)
+			return
+		}
+	}
+
 	// 1. Custom Rules Override
 	if e.domainChecker != nil {
 		override := e.domainChecker.HasCustomRule(domain)
@@ -137,6 +196,9 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 			e.standaloneForward(w, r, appName, startTime)
 			return
 		} else if override == 1 {
+			if e.tryDelegateBypass(w, r, appName, uid) {
+				return
+			}
 			reason := e.domainChecker.GetBlockReason(domain)
 			if reason == "" {
 				reason = "custom"
@@ -164,10 +226,13 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 		policy, matchedRule := rMatcher.MatchNetIP(domain, clientIP)
 		policyUpper := strings.ToUpper(policy)
 		if strings.HasPrefix(policyUpper, "REJECT") {
+			if e.tryDelegateBypass(w, r, appName, uid) {
+				return
+			}
 			e.standaloneBlock(w, r, "ruleset:"+matchedRule, appName, startTime)
 			return
 		} else if policyUpper == "DIRECT" && matchedRule != "FINAL" {
-			e.standaloneForward(w, r, appName, startTime)
+			e.standaloneForwardWithUID(w, r, appName, uid, startTime)
 			return
 		}
 	}
@@ -186,60 +251,25 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 	}
 
 	// 3. Fast Native Go Tries (Security then Ads)
-	e.mu.Lock()
-	secBlooms := e.secBlooms
-	secTries := e.secTries
-	adBlooms := e.adBlooms
-	adTries := e.adTries
-	e.mu.Unlock()
-
 	var matchedIDs []string
-
-	for i, secTrie := range secTries {
-		if secTrie == nil {
-			continue
-		}
-		var secBloom *BloomFilter
-		if i < len(secBlooms) {
-			secBloom = secBlooms[i]
-		}
-		if secBloom == nil || secBloom.MightContainDomainOrParent(domain) {
-			if secTrie.ContainsOrParent(domain) {
-				id := "security"
-				if i < len(e.secTrieIDs) {
-					id = e.secTrieIDs[i]
-				}
-				matchedIDs = append(matchedIDs, id)
-			}
-		}
-	}
-
-	for i, adTrie := range adTries {
-		if adTrie == nil {
-			continue
-		}
-		var adBloom *BloomFilter
-		if i < len(adBlooms) {
-			adBloom = adBlooms[i]
-		}
-		if adBloom == nil || adBloom.MightContainDomainOrParent(domain) {
-			if adTrie.ContainsOrParent(domain) {
-				id := "filter_list"
-				if i < len(e.adTrieIDs) {
-					id = e.adTrieIDs[i]
-				}
-				matchedIDs = append(matchedIDs, id)
-			}
-		}
+	if snap := e.acquireFilters(); snap != nil {
+		matchedIDs = snap.matchDomain(domain)
+		snap.release()
 	}
 
 	if len(matchedIDs) > 0 {
+		if e.tryDelegateBypass(w, r, appName, uid) {
+			return
+		}
 		e.standaloneBlock(w, r, strings.Join(matchedIDs, ","), appName, startTime)
 		return
 	}
 
 	// 4. Fallback Kotlin DomainChecker
 	if e.domainChecker != nil && e.domainChecker.IsBlocked(domain) {
+		if e.tryDelegateBypass(w, r, appName, uid) {
+			return
+		}
 		reason := e.domainChecker.GetBlockReason(domain)
 		if reason == "" {
 			reason = "filter_list"
@@ -248,8 +278,56 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 		return
 	}
 
-	// 5. Forward to Upstream
-	e.standaloneForward(w, r, appName, startTime)
+	// 5. If IPv6 is preferred and this is an A query for an allowed domain,
+	// suppress A only if the domain actually has an AAAA record.
+	if pref == "ipv6" && queryType == dns.TypeA && e.domainHasAAAA(domain) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeSuccess
+		_ = w.WriteMsg(m)
+		e.totalQueries.Add(1)
+		return
+	}
+
+	// 6. Forward to Upstream
+	e.standaloneForwardWithUID(w, r, appName, uid, startTime)
+}
+
+// domainHasAAAA checks whether the given domain has at least one non-zero AAAA
+// record via the engine's internal resolver.
+func (e *Engine) domainHasAAAA(domain string) bool {
+	e.mu.Lock()
+	resolver := e.resolver
+	e.mu.Unlock()
+	if resolver == nil {
+		return false
+	}
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(domain), dns.TypeAAAA)
+	msg.RecursionDesired = true
+
+	rawQuery, err := msg.Pack()
+	if err != nil {
+		return false
+	}
+
+	resp, err := resolver.Resolve(rawQuery)
+	if err != nil || isUpstreamBlocked(resp) {
+		return false
+	}
+
+	var respMsg dns.Msg
+	if err := respMsg.Unpack(resp); err != nil {
+		return false
+	}
+
+	for _, rr := range respMsg.Answer {
+		if aaaa, ok := rr.(*dns.AAAA); ok && !aaaa.AAAA.Equal(net.IPv6zero) {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupIP resolves a domain to an IP address using the Engine's internal resolver.
@@ -263,6 +341,9 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, r *dns.Msg, appOverride string) 
 // no A record (NXDOMAIN / empty answer) is NOT retried — that's treated as
 // intentional filtering by the user's configured DNS.
 func (e *Engine) lookupIP(domain string) (net.IP, error) {
+	if ip := e.resolveTailscaleMagicDNS(domain); ip != nil {
+		return ip, nil
+	}
 	e.mu.Lock()
 	resolver := e.resolver
 	e.mu.Unlock()
@@ -281,8 +362,16 @@ func (e *Engine) lookupIP(domain string) (net.IP, error) {
 		return nil, fmt.Errorf("pack query: %w", err)
 	}
 
-	// Use the full Resolve() pipeline (primary + fallback, respects DoH/DoT/DoQ)
-	resp, err := resolver.Resolve(rawQuery)
+	// Use Tailscale DNSConfig when active, falling back to the full Resolve() pipeline.
+	var resp []byte
+	if tsResp, tsHandled, tsErr := e.resolveViaTailscaleDNS(domain, rawQuery, false); tsHandled && tsErr == nil && len(tsResp) > 0 {
+		resp = tsResp
+	} else {
+		if tsHandled && tsErr != nil {
+			logf("[Tailscale/DNS] lookupIP failed for %s (%v), falling back to configured resolver", domain, tsErr)
+		}
+		resp, err = resolver.Resolve(rawQuery)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", domain, err)
 	}

@@ -1,7 +1,6 @@
 package app.pwhs.blockads.ui.wireguard.component
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +20,7 @@ import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.WireGuardProfile
 import app.pwhs.blockads.data.geoip.GeoIpLookup
+import app.pwhs.blockads.ui.proxyvpn.component.NodeLatencyBadge
+import app.pwhs.blockads.utils.NodePingResult
 import app.pwhs.blockads.utils.WireGuardGeoIpHelper
 import app.pwhs.blockads.utils.configIssue
 import app.pwhs.blockads.utils.describe
@@ -62,6 +64,8 @@ fun ProfileRow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    pingResult: NodePingResult? = null,
+    onPing: () -> Unit = {},
 ) {
     val firstPeer = profile.config.peers.firstOrNull()
     val endpoint = firstPeer?.endpoint ?: stringResource(R.string.wireguard_no_peer)
@@ -92,9 +96,8 @@ fun ProfileRow(
     }
 
     Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (issue != null) {
@@ -135,7 +138,7 @@ fun ProfileRow(
                     )
                 }
             } else {
-                app.pwhs.blockads.ui.proxyvpn.component.CountryFlag(countryCode = countryCode)
+                app.pwhs.blockads.ui.component.CountryFlag(countryCode = countryCode)
             }
             Spacer(Modifier.width(12.dp))
             Column(
@@ -192,13 +195,25 @@ fun ProfileRow(
                     )
                 }
             }
-            ProfileMenu(onEdit = onEdit, onRename = onRename, onDelete = onDelete)
+            Spacer(Modifier.width(8.dp))
+            NodeLatencyBadge(
+                result = pingResult,
+                onClick = onPing,
+            )
+            Spacer(Modifier.width(4.dp))
+            ProfileMenu(
+                onPing = onPing,
+                onEdit = onEdit,
+                onRename = onRename,
+                onDelete = onDelete,
+            )
         }
     }
 }
 
 @Composable
 private fun ProfileMenu(
+    onPing: () -> Unit,
     onEdit: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -215,6 +230,14 @@ private fun ProfileMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
         ) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.proxy_ping_single)) },
+                leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+                onClick = {
+                    expanded = false
+                    onPing()
+                },
+            )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.wireguard_action_edit)) },
                 leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },

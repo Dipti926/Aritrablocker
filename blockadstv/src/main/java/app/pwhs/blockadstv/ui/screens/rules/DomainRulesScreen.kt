@@ -37,17 +37,21 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import app.pwhs.blockadstv.R
 import app.pwhs.blockadstv.data.dao.CustomDnsRuleDao
 import app.pwhs.blockadstv.data.dao.WhitelistDomainDao
+import app.pwhs.blockadstv.data.datastore.TvPreferences
 import app.pwhs.blockadstv.data.entities.CustomDnsRule
 import app.pwhs.blockadstv.data.entities.RuleType
 import app.pwhs.blockadstv.data.entities.WhitelistDomain
+import app.pwhs.blockadstv.data.repository.FilterListRepository
 import app.pwhs.blockadstv.ui.components.TvTextInput
 import app.pwhs.blockadstv.ui.theme.DangerRed
 import app.pwhs.blockadstv.ui.theme.NeonGreen
@@ -62,11 +66,14 @@ fun DomainRulesScreen(
     modifier: Modifier = Modifier,
     whitelistDao: WhitelistDomainDao = koinInject(),
     customRuleDao: CustomDnsRuleDao = koinInject(),
+    tvPrefs: TvPreferences = koinInject(),
+    filterRepo: FilterListRepository = koinInject(),
 ) {
     val scope = rememberCoroutineScope()
     val whitelistDomains by whitelistDao.getAll().collectAsStateWithLifecycle(initialValue = emptyList())
     val customRules by customRuleDao.getAllFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     var domainInput by remember { mutableStateOf("") }
+    var selectedTab by remember { mutableStateOf(0) } // 0 = Domain Rules, 1 = SNI Proxy IP
 
     Column(
         modifier = modifier
@@ -75,7 +82,7 @@ fun DomainRulesScreen(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
-                imageVector = Icons.AutoMirrored.Default.Rule,
+                painter = painterResource(R.drawable.ic_crown),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(32.dp),
@@ -87,12 +94,36 @@ fun DomainRulesScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Whitelist or blacklist specific domains",
+            text = if (selectedTab == 0) {
+                "Whitelist or blacklist specific domains"
+            } else {
+                "Route TLS/HTTPS traffic to a custom SNI Proxy IP"
+            },
             style = MaterialTheme.typography.bodyLarge,
             color = TextSecondary,
         )
 
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            RulesTabChip(
+                label = "Domain Rules",
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+            )
+            RulesTabChip(
+                label = "SNI Proxy IP",
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+            )
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
+
+        if (selectedTab == 1) {
+            SniProxyRulesSection(tvPrefs = tvPrefs)
+            return@Column
+        }
 
         // Input row
         Row(
@@ -116,6 +147,7 @@ fun DomainRulesScreen(
                     if (domain.isNotEmpty()) {
                         scope.launch {
                             whitelistDao.insert(WhitelistDomain(domain = domain))
+                            filterRepo.reloadCustomRules()
                             domainInput = ""
                         }
                     }
@@ -136,6 +168,7 @@ fun DomainRulesScreen(
                                     domain = domain,
                                 )
                             )
+                            filterRepo.reloadCustomRules()
                             domainInput = ""
                         }
                     }
@@ -184,7 +217,10 @@ fun DomainRulesScreen(
                         domain = item.domain,
                         isAllow = true,
                         onDelete = {
-                            scope.launch { whitelistDao.delete(item) }
+                            scope.launch {
+                                whitelistDao.delete(item)
+                                filterRepo.reloadCustomRules()
+                            }
                         },
                     )
                 }
@@ -193,7 +229,10 @@ fun DomainRulesScreen(
                         domain = item.domain,
                         isAllow = false,
                         onDelete = {
-                            scope.launch { customRuleDao.delete(item) }
+                            scope.launch {
+                                customRuleDao.delete(item)
+                                filterRepo.reloadCustomRules()
+                            }
                         },
                     )
                 }
@@ -238,7 +277,7 @@ private fun DomainRuleRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = if (isAllow) Icons.Default.CheckCircle else Icons.Default.Block,
+            painter = painterResource(if (isAllow) R.drawable.ic_check else R.drawable.ic_shield_off),
             contentDescription = null,
             tint = if (isAllow) NeonGreen else DangerRed,
             modifier = Modifier.size(20.dp),
@@ -310,4 +349,49 @@ private fun ActionButton(
             color = if (isFocused) color else TextSecondary,
         )
     }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun RulesTabChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val activeColor = MaterialTheme.colorScheme.primary
+
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge,
+        color = when {
+            isFocused || selected -> activeColor
+            else -> TextSecondary
+        },
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                when {
+                    isFocused -> activeColor.copy(alpha = 0.25f)
+                    selected -> activeColor.copy(alpha = 0.14f)
+                    else -> MaterialTheme.colorScheme.surface
+                }
+            )
+            .border(
+                width = if (isFocused || selected) 2.dp else 1.dp,
+                color = if (isFocused || selected) activeColor else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .onFocusChanged { isFocused = it.isFocused }
+            .focusable()
+            .onKeyEvent { event ->
+                if (event.type == KeyEventType.KeyUp && (event.key == Key.Enter || event.key == Key.DirectionCenter)) {
+                    onClick()
+                    true
+                } else {
+                    false
+                }
+            }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    )
 }

@@ -1,8 +1,11 @@
 package app.pwhs.blockads.ui.appmanagement
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,15 +19,13 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.DropdownMenu
-import app.pwhs.blockads.ui.component.AppListSkeleton
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +38,8 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import app.pwhs.blockads.ui.appmanagement.component.AppManagementFilterBottomSheet
+import app.pwhs.blockads.ui.component.AppListSkeleton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,13 +49,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.component.LocalFloatingBottomBarPadding
 import app.pwhs.blockads.ui.appmanagement.component.AppManagementItem
+import app.pwhs.blockads.ui.appmanagement.component.AppPrivacyReportSheet
 import app.pwhs.blockads.ui.appmanagement.data.AppSortOption
+import app.pwhs.blockads.ui.appmanagement.data.AppUsageTimeRange
 import app.pwhs.blockads.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
@@ -61,6 +70,7 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun AppManagementScreen(
     modifier: Modifier = Modifier,
+    canNavigateBack: Boolean = true,
     onNavigateBack: () -> Unit = { },
     viewModel: AppManagementViewModel = koinViewModel()
 ) {
@@ -69,9 +79,21 @@ fun AppManagementScreen(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
     val totalAppCount by viewModel.totalAppCount.collectAsStateWithLifecycle()
-    var showSortMenu by remember { mutableStateOf(false) }
-    // 0 = All, 1 = Enabled (whitelisted), 2 = Disabled
+    val hasUsageStatsPermission by viewModel.hasUsageStatsPermission.collectAsStateWithLifecycle()
+    val usageTimeRange by viewModel.usageTimeRange.collectAsStateWithLifecycle()
+    val selectedAppPackage by viewModel.selectedAppPackage.collectAsStateWithLifecycle()
+    val selectedAppDomains by viewModel.selectedAppDomains.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var showFilterSheet by remember { mutableStateOf(false) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshUsageStats()
+    }
+    // 0 = All, 1 = Protected, 2 = Bypassed
     var filterOption by remember { mutableStateOf(0) }
+    val activeFilterCount = (if (filterOption != 0) 1 else 0) +
+        (if (sortOption != AppSortOption.NAME) 1 else 0) +
+        (if (hasUsageStatsPermission && usageTimeRange != AppUsageTimeRange.TODAY) 1 else 0)
 
     val userApps = remember(apps) {
         apps.filter { !it.isSystemApp }
@@ -90,6 +112,32 @@ fun AppManagementScreen(
 
     Scaffold(
         modifier = modifier,
+        floatingActionButton = {
+            FloatingActionButton(
+                modifier = Modifier.padding(bottom = LocalFloatingBottomBarPadding.current),
+                onClick = { showFilterSheet = true },
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ) {
+                BadgedBox(
+                    badge = {
+                        if (activeFilterCount > 0) {
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ) {
+                                Text("$activeFilterCount")
+                            }
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = stringResource(R.string.nav_filter),
+                    )
+                }
+            }
+        },
         topBar = {
             TopAppBar(
                 title = {
@@ -109,11 +157,13 @@ fun AppManagementScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
+                    if (canNavigateBack) {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back"
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -122,56 +172,6 @@ fun AppManagementScreen(
                             Icons.Filled.Refresh,
                             contentDescription = stringResource(R.string.app_management_refresh)
                         )
-                    }
-                    Box {
-                        IconButton(onClick = { showSortMenu = true }) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Sort,
-                                contentDescription = stringResource(R.string.app_management_sort)
-                            )
-                        }
-                        DropdownMenu(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            expanded = showSortMenu,
-                            onDismissRequest = { showSortMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        stringResource(R.string.app_management_sort_name),
-                                        fontWeight = if (sortOption == AppSortOption.NAME) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                },
-                                onClick = {
-                                    viewModel.setSortOption(AppSortOption.NAME)
-                                    showSortMenu = false
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        stringResource(R.string.app_management_sort_queries),
-                                        fontWeight = if (sortOption == AppSortOption.QUERIES) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                },
-                                onClick = {
-                                    viewModel.setSortOption(AppSortOption.QUERIES)
-                                    showSortMenu = false
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        stringResource(R.string.app_management_sort_blocked),
-                                        fontWeight = if (sortOption == AppSortOption.BLOCKED) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                },
-                                onClick = {
-                                    viewModel.setSortOption(AppSortOption.BLOCKED)
-                                    showSortMenu = false
-                                }
-                            )
-                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -214,60 +214,6 @@ fun AppManagementScreen(
                 ),
                 singleLine = true
             )
-
-            // Filter chips
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = filterOption == 0,
-                    onClick = { filterOption = 0 },
-                    label = {
-                        Text(
-                            text = stringResource(R.string.app_management_filter_all),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-                FilterChip(
-                    selected = filterOption == 1,
-                    onClick = { filterOption = 1 },
-                    label = {
-                        Text(
-                            text = stringResource(R.string.app_management_filter_protected),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-                FilterChip(
-                    selected = filterOption == 2,
-                    onClick = { filterOption = 2 },
-                    label = {
-                        Text(
-                            text = stringResource(R.string.app_management_filter_whitelisted),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-            }
 
             // Info notice
             Surface(
@@ -347,18 +293,61 @@ fun AppManagementScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = LocalFloatingBottomBarPadding.current + 80.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             items(filteredApps, key = { it.packageName }) { app ->
                                 AppManagementItem(
                                     app = app,
-                                    onToggle = { viewModel.toggleApp(app.packageName) }
+                                    onToggle = { viewModel.toggleApp(app.packageName) },
+                                    onClick = { viewModel.selectApp(app.packageName) }
                                 )
                             }
                         }
                     }
                 }
             }
+        }
+
+        val selectedApp = remember(apps, selectedAppPackage) {
+            selectedAppPackage?.let { pkg -> apps.firstOrNull { it.packageName == pkg } }
+        }
+        if (selectedApp != null) {
+            AppPrivacyReportSheet(
+                app = selectedApp,
+                domains = selectedAppDomains,
+                hasUsageStatsPermission = hasUsageStatsPermission,
+                timeRange = usageTimeRange,
+                onToggleVpn = { viewModel.toggleApp(selectedApp.packageName) },
+                onDismiss = { viewModel.selectApp(null) }
+            )
+        }
+
+        if (showFilterSheet) {
+            AppManagementFilterBottomSheet(
+                filterOption = filterOption,
+                onFilterOptionChange = { filterOption = it },
+                sortOption = sortOption,
+                onSortOptionChange = { viewModel.setSortOption(it) },
+                hasUsageStatsPermission = hasUsageStatsPermission,
+                usageTimeRange = usageTimeRange,
+                onUsageTimeRangeChange = { viewModel.setUsageTimeRange(it) },
+                onGrantUsageAccess = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                },
+                hasActiveFilters = activeFilterCount > 0,
+                onResetFilters = {
+                    filterOption = 0
+                    viewModel.setSortOption(AppSortOption.NAME)
+                    viewModel.setUsageTimeRange(AppUsageTimeRange.TODAY)
+                },
+                onDismiss = { showFilterSheet = false },
+            )
         }
     }
 }

@@ -1,9 +1,7 @@
 package app.pwhs.blockads.service
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.os.Build
-import android.system.OsConstants
+import app.pwhs.blockads.R
 import app.pwhs.blockads.data.dao.DnsLogDao
 import app.pwhs.blockads.data.entities.DnsLogEntry
 import app.pwhs.blockads.data.repository.FilterListRepository
@@ -16,13 +14,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import timber.log.Timber
-import tunnel.AppResolver
+import tunnel.AppDomainChecker
 import tunnel.DomainChecker
 import tunnel.FirewallChecker
 import tunnel.SocketProtector
-import tunnel.UIDResolver
-import java.net.InetAddress
-import java.net.InetSocketAddress
 
 /**
  * Bridge between Android VpnService and the Go DNS tunnel engine.
@@ -36,7 +31,7 @@ class GoTunnelAdapter(
     private val firewallManagerProvider: () -> FirewallManager?,
     private val recordLogProvider: () -> Boolean,
 ) {
-    private val engine = tunnel.Tunnel.newEngine()
+    internal val engine = tunnel.Tunnel.newEngine()
 
     init {
         TunnelRuleLoader.loadGeoIPDatabase(context, engine)
@@ -70,6 +65,8 @@ class GoTunnelAdapter(
 
     fun setSplitDNSZones(zones: String) = engine.setSplitDNSZones(zones)
 
+    fun setUseWireGuardDns(enabled: Boolean) = engine.setUseWireGuardDNS(enabled)
+
     fun configureSafeSearch(safeSearchEnabled: Boolean, youtubeRestricted: Boolean) {
         engine.setSafeSearch(safeSearchEnabled)
         engine.setYouTubeRestricted(youtubeRestricted)
@@ -85,68 +82,24 @@ class GoTunnelAdapter(
             override fun getBlockReason(domain: String): String = filterRepo.getBlockReason(domain)
             override fun hasCustomRule(domain: String): Long = filterRepo.hasCustomRule(domain)
         })
-    }
-
-    private fun setupUidResolver() {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        if (cm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        engine.setUIDResolver(UIDResolver { protocol, localIP, localPort, remoteIP, remotePort ->
-            try {
-                val proto = when (protocol.toInt()) {
-                    6 -> OsConstants.IPPROTO_TCP
-                    17 -> OsConstants.IPPROTO_UDP
-                    else -> return@UIDResolver -1L
-                }
-                val local = InetSocketAddress(InetAddress.getByName(localIP), localPort.toInt())
-                val remote = InetSocketAddress(InetAddress.getByName(remoteIP), remotePort.toInt())
-                cm.getConnectionOwnerUid(proto, local, remote).toLong()
-            } catch (e: Exception) {
-                -1L
-            }
+        engine.setAppDomainChecker(AppDomainChecker { domain, appName ->
+            filterRepo.checkAppRule(domain, appName)
         })
     }
 
-    private fun setupAppUidResolver() {
-        engine.setAppUidResolver(tunnel.AppUidResolver { uid ->
-            try {
-                context.packageManager.getPackagesForUid(uid.toInt())?.firstOrNull() ?: ""
-            } catch (e: Exception) {
-                ""
-            }
-        })
-    }
+    private fun setupUidResolver() = GoTunnelResolvers.setupUidResolver(context, engine)
 
-    /**
-     * Set up the app resolver to get the AppName for every DNS query (used for logging).
-     * Uses [AppNameResolver] to map source port → UID → app name.
-     */
-    private fun setupAppResolver() {
-        engine.setAppResolver(AppResolver { sourcePort, sourceIP, destIP, destPort ->
-            try {
-                val identity = appNameResolver.resolveIdentity(
-                    sourcePort.toInt(), sourceIP, destIP, destPort.toInt()
-                )
-                // Prefer packageName so the LogCallback can resolve a real
-                // app label. For system UIDs (netd 1052, dns_resolver, …)
-                // there is no package — fall back to the friendly appName
-                // so Go doesn't keep its "RootProxy" default.
-                when {
-                    identity.packageName.isNotEmpty() -> identity.packageName
-                    identity.appName.isNotEmpty() -> identity.appName
-                    else -> ""
-                }
-            } catch (e: Exception) {
-                Timber.e(e, "App resolve failed")
-                ""
-            }
-        })
-    }
+    private fun setupAppUidResolver() = GoTunnelResolvers.setupAppUidResolver(context, engine)
+
+    private fun setupAppResolver() = GoTunnelResolvers.setupAppResolver(engine, appNameResolver)
 
     /**
      * Set up the firewall checker for per-app DNS blocking.
      * Receives the already resolved appName from Go, and checks [FirewallManager.shouldBlock].
      */
     private fun setupFirewallChecker() {
+        val initialFwManager = firewallManagerProvider()
+        engine.setFirewallEnabled(initialFwManager != null && initialFwManager.hasActiveRules())
         engine.setFirewallChecker(FirewallChecker { appName ->
             val fwManager = firewallManagerProvider() ?: return@FirewallChecker false
             try {
@@ -171,6 +124,14 @@ class GoTunnelAdapter(
      */
     fun setConnLogEnabled(enabled: Boolean) {
         engine.setConnLogEnabled(enabled)
+    }
+
+    fun setSniProxyRules(rulesJson: String) {
+        try {
+            engine.setSniProxyRules(rulesJson)
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to update SNI proxy rules")
+        }
     }
 
     fun setBlockDohBypass(enabled: Boolean) {
@@ -202,30 +163,40 @@ class GoTunnelAdapter(
      */
     private fun setupLogCallback() {
         engine.setConnLogEnabled(recordLogProvider())
+        val ownPackage = context.packageName
+        val ownAppName = runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(context.applicationInfo).toString()
+        }.getOrDefault(context.getString(app.pwhs.blockads.R.string.app_name))
+
         engine.setLogCallback { domain, blocked, queryType, responseTimeMs, packageNameOrAppName, resolvedIP, blockedBy ->
             if (!recordLogProvider()) return@setLogCallback
+            if (packageNameOrAppName == ownPackage || packageNameOrAppName == ownAppName) return@setLogCallback
 
             scope.launch(Dispatchers.IO) {
                 try {
-                    val friendlyAppName = if (packageNameOrAppName.contains(".")) {
-                        runCatching {
-                            val pm = context.packageManager
-                            pm.getApplicationLabel(pm.getApplicationInfo(packageNameOrAppName, 0)).toString()
-                        }.getOrDefault(packageNameOrAppName)
-                    } else {
-                        packageNameOrAppName
-                    }
+                    val (friendlyAppName, cleanPackageName) = DnsLogMapper.resolveAppIdentity(
+                        packageNameOrAppName,
+                        context,
+                        appNameResolver
+                    )
 
                     val resolvedDomain = IpDomainResolver.resolve(domain, resolvedIP)
                     IpDomainResolver.remember(domain, resolvedIP)
                     val countryCode = app.pwhs.blockads.data.geoip.GeoIpLookup.getCountryCode(resolvedIP, resolvedDomain)
+                    val isConnection = blockedBy == "connection" || domain.startsWith("TCP ", ignoreCase = true) || domain.startsWith("UDP ", ignoreCase = true)
+                    val effectiveQueryType = if (isConnection) {
+                        if (domain.startsWith("UDP ", ignoreCase = true)) "UDP" else "TCP"
+                    } else {
+                        DnsLogMapper.dnsQueryTypeToString(queryType.toInt())
+                    }
                     val entry = DnsLogEntry(
                         domain = resolvedDomain,
                         isBlocked = blocked,
-                        queryType = dnsQueryTypeToString(queryType.toInt()),
+                        queryType = effectiveQueryType,
                         responseTimeMs = responseTimeMs,
                         appName = friendlyAppName,
-                        packageName = packageNameOrAppName,
+                        packageName = cleanPackageName,
                         resolvedIp = resolvedIP,
                         blockedBy = blockedBy,
                         countryCode = countryCode,
@@ -237,13 +208,26 @@ class GoTunnelAdapter(
                 }
             }
         }
+
+        engine.setMitmLogCallback { action, rule, method, resourceType, initiator, url, detail ->
+            val logAction = when (action) {
+                "BLOCKED" -> app.pwhs.blockads.data.logging.HttpLogAction.BLOCKED
+                "SURROGATE" -> app.pwhs.blockads.data.logging.HttpLogAction.SURROGATE
+                "SCRIPTLET" -> app.pwhs.blockads.data.logging.HttpLogAction.SCRIPTLET
+                else -> app.pwhs.blockads.data.logging.HttpLogAction.ALLOWED
+            }
+            app.pwhs.blockads.data.logging.HttpDebugLogStore.record(
+                source = "HTTPS", action = logAction, rule = rule, method = method,
+                resourceType = resourceType, initiator = initiator, url = url, detail = detail
+            )
+        }
     }
 
     fun start(
         vpnInterface: android.os.ParcelFileDescriptor, 
         wgConfigJson: String = "",
         httpsFilteringEnabled: Boolean = false,
-        selectedBrowsers: Set<String> = emptySet(),
+        selectedBrowsers: Set<String>? = null,
         certDir: String = "",
         filterHttp3: Boolean = false,
         blockDohBypass: Boolean = false,
@@ -266,13 +250,15 @@ class GoTunnelAdapter(
             Timber.e(e, "Failed to configure proxy node in Go engine")
         }
 
-        val mitmMode = httpsFilteringEnabled && certDir.isNotEmpty() && wgConfigJson.isEmpty()
+        val mitmMode = httpsFilteringEnabled &&
+            certDir.isNotEmpty() &&
+            wgConfigJson.isEmpty()
         engine.setUseTcpStack(mitmMode)
 
         if (mitmMode) {
             try {
                 val pm = context.packageManager
-                val browsers = selectedBrowsers.ifEmpty { TunnelRuleLoader.loadPresetBrowsers(context) }
+                val browsers = selectedBrowsers ?: TunnelRuleLoader.loadPresetBrowsers(context)
                 val uids = browsers.mapNotNull { pkg ->
                     runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
                 }.joinToString(",")
@@ -286,6 +272,8 @@ class GoTunnelAdapter(
             } catch (e: Exception) {
                 Timber.e(e, "Failed to init stack MITM on VPN boot")
             }
+        } else {
+            engine.stopStackMitm()
         }
 
         setupAppResolver()
@@ -343,6 +331,7 @@ class GoTunnelAdapter(
         setupFirewallChecker()
         setupLogCallback()
         setupUidResolver()
+        setupAppUidResolver()
 
         updateTries()
         updateCosmeticRules()
@@ -385,71 +374,38 @@ class GoTunnelAdapter(
      */
     fun isEngineRunning(): Boolean = engine.isRunning
 
+    fun startTransparentMitm(port: Int = 15354): Boolean = runCatching {
+        engine.startTransparentMitm(port.toLong())
+        true
+    }.onFailure { Timber.e(it, "Failed to start transparent MITM proxy") }.getOrDefault(false)
+
+    fun stopTransparentMitm() {
+        runCatching { engine.stopTransparentMitm() }
+    }
+
     fun stop() {
         isRunning = false
+        stopTransparentMitm()
         engine.stop()
         Timber.d("Go tunnel engine stopped")
     }
 
-    /**
-     * Update the Go engine with the latest Trie and Bloom Filter file paths dynamically.
-     * Paths are CSV-formatted strings (e.g., "path1,path2,path3").
-     */
+    fun lookupIP(domain: String): ByteArray? = runCatching {
+        engine.resolveIP(domain)
+    }.getOrNull()
+
     fun updateTries() {
         engine.setTries(filterRepo.getAdTriePath(), filterRepo.getSecurityTriePath(), filterRepo.getAdBloomPath(), filterRepo.getSecurityBloomPath())
     }
 
-    /**
-     * Load the latest cosmetic rules + scriptlet rules from the cache
-     * and send them to the Go engine.
-     */
     fun updateCosmeticRules() {
-        runCatching {
-            val css = TunnelRuleLoader.loadCosmeticCss(context)
-            engine.setCosmeticCSS(css)
-            Timber.d("Cosmetic CSS updated for engine: %d bytes", css.length)
-        }.onFailure {
-            Timber.e(it, "Failed to load cosmetic CSS for engine")
-            engine.setCosmeticCSS("")
-        }
-
-        runCatching {
-            val js = TunnelRuleLoader.loadScriptletsJs(context)
-            engine.setScriptletsRuntime(js)
-            Timber.d("Scriptlets runtime updated for engine: %d bytes", js.length)
-        }.onFailure { Timber.e(it, "Failed to load scriptlets JS for engine") }
-
-        runCatching {
-            val manifest = TunnelRuleLoader.loadRuleManifest(context)
-            engine.setRuleManifestJSON(manifest)
-            Timber.d("Rule manifest updated for engine: %d bytes", manifest.length)
-        }.onFailure { Timber.e(it, "Failed to load rule manifest for engine") }
-
-        runCatching {
-            TunnelRuleLoader.loadModules(context, engine)
-        }.onFailure { Timber.e(it, "Failed to load modular rules for engine") }
-
-        runCatching {
-            val sp = filterRepo.getScriptletsPath()
-            if (sp != null && java.io.File(sp).exists()) engine.setScriptletRulesFromFile(sp) else engine.setScriptletRules("")
-        }.onFailure {
-            Timber.e(it, "Failed to load scriptlet rules for engine")
-            engine.setScriptletRules("")
-        }
-
-        runCatching {
-            val patterns = TunnelRuleLoader.loadAdPathPatterns(context)
-            engine.setAdPathPatterns(patterns)
-            if (patterns.isNotEmpty()) Timber.d("Ad path patterns loaded: ${patterns.lines().size} patterns")
-        }.onFailure {
-            Timber.e(it, "Failed to load ad path patterns for engine")
-            engine.setAdPathPatterns("")
-        }
+        TunnelRuleLoader.updateCosmeticRules(context, engine, filterRepo)
     }
 
-    /**
-     * Get engine statistics as JSON.
-     */
+    fun reloadExtraPassthrough() {
+        TunnelRuleLoader.loadExtraPassthrough(context, engine)
+    }
+
     fun getStats(): String = engine.stats
 
     fun setRulesetConfig(content: String): Long = runCatching {
@@ -461,9 +417,91 @@ class GoTunnelAdapter(
 
     fun clearRulesetConfig() = engine.clearRulesetConfig()
 
-    companion object {
-        private fun dnsQueryTypeToString(type: Int): String = when (type) {
-            1 -> "A"; 28 -> "AAAA"; 5 -> "CNAME"; else -> "OTHER"
+    fun configureTailscale(state: String, url: String, key: String): String =
+        runCatching { engine.configureTailscale(state, url, key) }.getOrDefault("{}")
+
+    fun setTailscaleTaildropReceiver(receiver: tunnel.TaildropReceiver) {
+        runCatching { engine.setTailscaleTaildropReceiver(receiver) }
+    }
+
+    fun setTailscaleTaildropDir(dir: String) {
+        runCatching { engine.setTailscaleTaildropDir(dir) }
+    }
+
+    fun sendTailscaleFile(target: String, fileName: String, filePath: String): Result<Unit> =
+        runCatching { engine.sendTailscaleFile(target, fileName, filePath) }
+
+    fun sendTailscaleFileWithProgress(
+        transferId: String,
+        target: String,
+        fileName: String,
+        filePath: String,
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit,
+    ): Result<Unit> = runCatching {
+        val cb = object : tunnel.TaildropSendProgressCallback {
+            override fun onProgress(id: String, bytesSent: Long, totalBytes: Long) {
+                onProgress(bytesSent, totalBytes)
+            }
         }
+        engine.sendTailscaleFileWithProgress(transferId, target, fileName, filePath, cb)
+    }
+
+    fun cancelTailscaleFileTransfer(transferId: String): Boolean =
+        runCatching { engine.cancelTailscaleFileTransfer(transferId) }.getOrDefault(false)
+
+    fun startTailscaleAuth(host: String): String =
+        runCatching { engine.startTailscaleAuth(host) }.getOrDefault("")
+
+    fun startTailscaleSession(host: String) {
+        runCatching { engine.startTailscaleSession(host) }
+    }
+
+    fun stopTailscale() {
+        runCatching { engine.stopTailscale() }
+    }
+
+    fun getTailscaleStatus(): String =
+        runCatching { engine.tailscaleStatus }.getOrDefault("""{"state":"DISCONNECTED"}""")
+
+    fun getTailscaleState(): String =
+        runCatching { engine.tailscaleState }.getOrDefault("{}")
+
+    fun setTailscaleExitNode(id: Long) {
+        runCatching { engine.setTailscaleExitNode(id) }
+    }
+
+    fun setTailscaleAdvertiseExitNode(enabled: Boolean) {
+        runCatching { engine.setTailscaleAdvertiseExitNode(enabled) }
+    }
+
+    fun setTailscaleAdBlockEnabled(enabled: Boolean) {
+        runCatching { engine.setTailscaleAdBlockEnabled(enabled) }
+    }
+
+    fun pingTailscalePeer(target: String): String =
+        runCatching { engine.pingTailscalePeer(target) }.getOrDefault("""{"error":"Ping failed"}""")
+
+    fun isTailscaleActive(): Boolean =
+        runCatching { engine.isTailscaleActive }.getOrDefault(false)
+
+    fun getTailscaleRoutesJson(): String =
+        runCatching { engine.tailscaleRoutesJSON }.getOrDefault("")
+
+    fun startTransparentProxy(port: Int): Boolean = runCatching {
+        engine.startTransparentProxy(port.toLong())
+        true
+    }.onFailure { Timber.e(it, "Failed to start transparent TCP proxy on port $port") }.getOrDefault(false)
+
+    fun stopTransparentProxy() {
+        runCatching { engine.stopTransparentProxy() }
+    }
+
+    fun startStandaloneUDPProxy(port: Int): Boolean = runCatching {
+        engine.startStandaloneUDPProxy(port.toLong())
+        true
+    }.onFailure { Timber.e(it, "Failed to start standalone UDP proxy on port $port") }.getOrDefault(false)
+
+    fun stopStandaloneUDPProxy() {
+        runCatching { engine.stopStandaloneUDPProxy() }
     }
 }

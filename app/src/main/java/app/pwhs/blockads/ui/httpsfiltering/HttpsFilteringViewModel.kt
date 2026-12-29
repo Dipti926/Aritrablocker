@@ -14,14 +14,23 @@ import androidx.lifecycle.viewModelScope
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.service.AdBlockVpnService
 import app.pwhs.blockads.service.ServiceController
-import app.pwhs.blockads.utils.SystemCertificateInstaller
+import app.pwhs.blockads.utils.safeLabel
+import app.pwhs.blockads.utils.AnalyticsTracker
+import app.pwhs.blockads.utils.CaCertHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.core.component.KoinComponent
@@ -73,27 +82,57 @@ class HttpsFilteringViewModel(
     private val _events = MutableSharedFlow<HttpsFilteringEvent>()
     val events: SharedFlow<HttpsFilteringEvent> = _events.asSharedFlow()
 
+    val isProxyVpnActive: StateFlow<Boolean> = kotlinx.coroutines.flow.combine(
+        appPrefs.routingMode,
+        appPrefs.activeProxyType,
+    ) { mode, proxyType ->
+        app.pwhs.blockads.domain.RoutingCapabilities.isHttpsFilteringBlockedByWireGuard(mode, proxyType)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     init {
         loadState()
+        appPrefs.httpsFilteringEnabled
+            .drop(1)
+            .distinctUntilChanged()
+            .onEach { enabled ->
+                _isEnabled.value = enabled
+                if (!enabled) {
+                    _isProxyRunning.value = false
+                } else if (!_isProxyRunning.value) {
+                    val caPem = withContext(Dispatchers.IO) { ensureCaCertPem() }
+                    if (_isEnabled.value && !caPem.isNullOrEmpty()) {
+                        _caCertPem.value = caPem
+                        _isProxyRunning.value = true
+                    }
+                    verifyCert(showLoading = false)
+                }
+            }.launchIn(viewModelScope)
     }
+
+    private suspend fun isWireGuardConflictActive(): Boolean =
+        app.pwhs.blockads.domain.RoutingCapabilities.isHttpsFilteringBlockedByWireGuard(
+            appPrefs.getRoutingModeSnapshot(),
+            appPrefs.getActiveProxyTypeSnapshot(),
+        )
 
     // ── Public API ───────────────────────────────────────────────────────
 
     /** Toggle HTTPS filtering on or off. */
     fun toggleEnabled(enabled: Boolean) {
         viewModelScope.launch {
+            if (enabled && isWireGuardConflictActive()) {
+                _events.emit(HttpsFilteringEvent.ProxyVpnActiveConflict)
+                return@launch
+            }
+            if (enabled && _certStatus.value == CertStatus.NOT_INSTALLED) {
+                _events.emit(HttpsFilteringEvent.CertNotInstalled)
+                return@launch
+            }
             _isEnabled.value = enabled
             appPrefs.setHttpsFilteringEnabled(enabled)
+            AnalyticsTracker.trackFeatureToggle(AnalyticsTracker.TrackedFeature.HTTPS_FILTERING, enabled)
 
             if (enabled) {
-                // HTTPS filtering and WireGuard routing are mutually
-                // exclusive: TcpIpStack terminates flows and dials the
-                // destination directly, bypassing the WG tunnel. Turn
-                // WG off so the user gets a single, working mode.
-                if (appPrefs.getRoutingModeSnapshot() == AppPreferences.ROUTING_MODE_WIREGUARD) {
-                    appPrefs.setRoutingMode(AppPreferences.ROUTING_MODE_DIRECT)
-                    _events.emit(HttpsFilteringEvent.WireGuardDisabledForHttps)
-                }
                 startProxy()
             } else {
                 stopProxy()
@@ -146,9 +185,11 @@ class HttpsFilteringViewModel(
      * Checks the Android trust store for a certificate matching our
      * Root CA's byte encoding. Works for both User and System (Root) stores.
      */
-    fun verifyCert() {
+    fun verifyCert(showLoading: Boolean = false) {
         viewModelScope.launch {
-            _certStatus.value = CertStatus.CHECKING
+            if (showLoading || _certStatus.value == CertStatus.UNKNOWN) {
+                _certStatus.value = CertStatus.CHECKING
+            }
             val installed = withContext(Dispatchers.IO) { checkCertInTrustStore() }
             _certStatus.value = if (installed) CertStatus.INSTALLED else CertStatus.NOT_INSTALLED
         }
@@ -156,59 +197,23 @@ class HttpsFilteringViewModel(
 
     /**
      * Checks if our Root CA is installed in the Android trust store (user or system).
-     *
-     * Approach: Load the "AndroidCAStore" KeyStore, iterate all aliases,
-     * and compare each certificate's raw DER bytes with our CA's bytes.
      */
     fun checkCertInTrustStore(): Boolean {
-        try {
-            // Get our CA cert PEM
+        val caPem = ensureCaCertPem()
+        return CaCertHelper.checkCertInTrustStore(caPem)
+    }
+
+    private fun ensureCaCertPem(): String? {
+        var pem = _caCertPem.value
+        if (pem.isNullOrEmpty()) {
             val certDir = getApplication<Application>().filesDir.absolutePath
-            var caPem = engine.getMitmCACert(certDir)
-            if (caPem.isNullOrEmpty()) {
-                caPem = engine.startStackMitm(certDir)
-                if (caPem.isNotEmpty()) {
-                    _caCertPem.value = caPem
-                }
+            pem = engine.getMitmCACert(certDir)
+            if (pem.isNullOrEmpty()) {
+                pem = engine.startStackMitm(certDir)
             }
-            if (caPem.isNullOrEmpty()) {
-                Timber.d("Cert verification: no CA cert generated yet")
-                return false
-            }
-
-            // Parse our CA cert
-            val certFactory = java.security.cert.CertificateFactory.getInstance("X.509")
-            val ourCert = certFactory.generateCertificate(
-                caPem.byteInputStream()
-            ) as java.security.cert.X509Certificate
-            val ourEncoded = ourCert.encoded
-
-            // Check Android trust store (contains both "user:" and "system:" certs)
-            val ks = java.security.KeyStore.getInstance("AndroidCAStore")
-            ks.load(null)
-
-            for (alias in ks.aliases()) {
-                val cert = ks.getCertificate(alias) as? java.security.cert.X509Certificate
-                    ?: continue
-
-                if (cert.encoded.contentEquals(ourEncoded)) {
-                    val isSystem = alias.startsWith("system:")
-                    Timber.d("Cert verification: found matching CA in trust store (alias=$alias, isSystem=$isSystem)")
-                    return true
-                }
-            }
-
-            if (SystemCertificateInstaller.isModuleInstalled(caPem)) {
-                Timber.d("Cert verification: found matching CA in Magisk module")
-                return true
-            }
-
-            Timber.d("Cert verification: CA not found in user/system trust store")
-            return false
-        } catch (e: Exception) {
-            Timber.e(e, "Cert verification failed")
-            return false
+            if (!pem.isNullOrEmpty()) _caCertPem.value = pem
         }
+        return pem?.takeIf { it.isNotEmpty() }
     }
 
     /**
@@ -219,58 +224,25 @@ class HttpsFilteringViewModel(
      */
     fun exportCaCert() {
         viewModelScope.launch {
-            var pem = _caCertPem.value
-            if (pem.isNullOrEmpty()) {
-                val certDir = getApplication<Application>().filesDir.absolutePath
-                pem = engine.startStackMitm(certDir)
-                if (pem.isNotEmpty()) {
-                    _caCertPem.value = pem
-                }
-            }
-            if (pem.isNullOrEmpty()) {
+            val pem = ensureCaCertPem()
+            if (pem == null) {
                 _events.emit(HttpsFilteringEvent.Error("Could not generate CA certificate."))
                 return@launch
             }
 
             try {
                 withContext(Dispatchers.IO) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        // ── MediaStore (Android 10+) ─────────────────────────
-                        val fileName = "BlockAds-RootCA.crt"
-                        val resolver = getApplication<Application>().contentResolver
-
-                        // Delete old file if exists (overwrite)
-                        resolver.delete(
-                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                            "${MediaStore.Downloads.DISPLAY_NAME} = ?",
-                            arrayOf(fileName)
-                        )
-
-                        val values = ContentValues().apply {
-                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                            put(MediaStore.Downloads.MIME_TYPE, "application/x-x509-ca-cert")
-                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                        }
-
-                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                            ?: throw Exception("Failed to create MediaStore entry")
-
-                        resolver.openOutputStream(uri)?.use { out ->
-                            out.write(pem.toByteArray())
-                        } ?: throw Exception("Failed to open output stream")
-
-                        _certExported.value = true
+                    val fileName = "BlockAds-RootCA.crt"
+                    val legacyFile = app.pwhs.blockads.utils.CaCertHelper.saveCertToDownloads(
+                        getApplication(),
+                        pem,
+                        fileName
+                    )
+                    _certExported.value = true
+                    if (legacyFile == null) {
                         _events.emit(HttpsFilteringEvent.CaCertSavedToDownloads(fileName))
                     } else {
-                        // ── Legacy (Android 9-) ─────────────────────────────
-                        @Suppress("DEPRECATION")
-                        val downloadsDir = Environment.getExternalStoragePublicDirectory(
-                            Environment.DIRECTORY_DOWNLOADS
-                        )
-                        val file = File(downloadsDir, "BlockAds-RootCA.crt")
-                        file.writeText(pem)
-                        _certExported.value = true
-                        _events.emit(HttpsFilteringEvent.CaCertExportedLegacy(file))
+                        _events.emit(HttpsFilteringEvent.CaCertExportedLegacy(legacyFile))
                     }
                 }
             } catch (e: Exception) {
@@ -281,79 +253,9 @@ class HttpsFilteringViewModel(
     }
 
     /**
-     * Installs the CA certificate directly to the Android User CA store on rooted devices.
-     * Takes effect immediately without needing a reboot.
-     */
-    fun installToUserStoreViaRoot() {
-        viewModelScope.launch {
-            var pem = _caCertPem.value
-            if (pem.isNullOrEmpty()) {
-                val certDir = getApplication<Application>().filesDir.absolutePath
-                pem = engine.startStackMitm(certDir)
-                if (pem.isNotEmpty()) {
-                    _caCertPem.value = pem
-                }
-            }
-            if (pem.isNullOrEmpty()) {
-                _events.emit(HttpsFilteringEvent.Error("CA certificate is not ready."))
-                return@launch
-            }
-            val result = withContext(Dispatchers.IO) {
-                app.pwhs.blockads.utils.SystemCertificateInstaller.installToUserStoreViaRoot(pem)
-            }
-            if (result.isSuccess) {
-                _certStatus.value = CertStatus.INSTALLED
-                _certExported.value = true
-                _events.emit(HttpsFilteringEvent.CaCertSavedToDownloads("User Store (${result.getOrNull()}.0)"))
-            } else {
-                _events.emit(HttpsFilteringEvent.Error("Root install failed: ${result.exceptionOrNull()?.message}"))
-            }
-        }
-    }
-
-    /**
-     * Installs the CA certificate as a Magisk module on rooted devices.
-     */
-    fun installToSystemStore() {
-        viewModelScope.launch {
-            var pem = _caCertPem.value
-            if (pem.isNullOrEmpty()) {
-                val certDir = getApplication<Application>().filesDir.absolutePath
-                pem = engine.startStackMitm(certDir)
-                if (pem.isNotEmpty()) {
-                    _caCertPem.value = pem
-                }
-            }
-            if (pem.isNullOrEmpty()) {
-                _events.emit(HttpsFilteringEvent.Error("CA certificate is not ready."))
-                return@launch
-            }
-            val result = withContext(Dispatchers.IO) {
-                app.pwhs.blockads.utils.SystemCertificateInstaller.installToSystemStore(pem)
-            }
-            if (result.isSuccess) {
-                _certStatus.value = CertStatus.INSTALLED
-                _certExported.value = true
-                _events.emit(HttpsFilteringEvent.CaCertSavedToDownloads("Magisk Module (${result.getOrNull()}.0)"))
-            } else {
-                _events.emit(HttpsFilteringEvent.Error("Root install failed: ${result.exceptionOrNull()?.message}"))
-            }
-        }
-    }
-
-    /**
      * Open Android Security Settings where user can install the certificate.
      */
-    fun createSecuritySettingsIntent(): Intent {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Android 11+: direct to "Install from storage"
-            Intent("android.settings.SECURITY_SETTINGS")
-        } else {
-            Intent("android.credentials.INSTALL").apply {
-                type = "application/x-x509-ca-cert"
-            }
-        }
-    }
+    fun createSecuritySettingsIntent(): Intent = CaCertHelper.createSecuritySettingsIntent()
 
     // ── Internal ─────────────────────────────────────────────────────────
 
@@ -374,7 +276,7 @@ class HttpsFilteringViewModel(
             val certDir = getApplication<Application>().filesDir.absolutePath
             val caCert = engine.getMitmCACert(certDir)
             if (!caCert.isNullOrEmpty()) {
-                _isProxyRunning.value = true
+                _isProxyRunning.value = enabled
                 _caCertPem.value = caCert
             }
 
@@ -385,21 +287,10 @@ class HttpsFilteringViewModel(
     private fun startProxy() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val certDir = getApplication<Application>().filesDir.absolutePath
-                engine.setUseTcpStack(true)
-                val caPem = engine.startStackMitm(certDir)
-                if (caPem.isNotEmpty()) {
+                val caPem = ensureCaCertPem()
+                if (!caPem.isNullOrEmpty()) {
                     _caCertPem.value = caPem
                     _isProxyRunning.value = true
-                    syncUidsToGoEngine(_browsers.value)
-                    try {
-                        val passthrough = getApplication<Application>().assets
-                            .open("https_passthrough.txt")
-                            .bufferedReader().use { it.readText() }
-                        engine.setExtraPassthroughSuffixes(passthrough)
-                    } catch (e: Exception) {
-                        Timber.w(e, "Failed to load https_passthrough.txt asset")
-                    }
                     _events.emit(HttpsFilteringEvent.ProxyStarted)
                     Timber.d("HTTPS filtering started (stack MITM)")
                 } else {
@@ -415,24 +306,12 @@ class HttpsFilteringViewModel(
     private fun stopProxy() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                engine.stopStackMitm()
-                engine.setUseTcpStack(false)
                 _isProxyRunning.value = false
-                _caCertPem.value = null
                 _events.emit(HttpsFilteringEvent.ProxyStopped)
                 Timber.d("HTTPS filtering stopped")
             } catch (e: Exception) {
                 Timber.e(e, "Error stopping HTTPS filtering")
             }
-        }
-    }
-
-    private fun syncUidsToGoEngine(browsers: List<BrowserInfo>) {
-        val selectedUids = browsers
-            .filter { it.isSelected }
-            .joinToString(",") { it.uid.toString() }
-        if (selectedUids.isNotEmpty()) {
-            engine.setMitmAllowedUIDs(selectedUids)
         }
     }
 
@@ -451,7 +330,7 @@ class HttpsFilteringViewModel(
         }
 
         // Load saved selected browsers from prefs
-        val savedSelected = appPrefs.getSelectedBrowsersSnapshot()
+        val savedSelected = appPrefs.getSelectedBrowsersOrNullSnapshot()
         val curatedBrowsers = try {
             getApplication<Application>().assets.open("preset/browsers.txt")
                 .bufferedReader()
@@ -471,14 +350,14 @@ class HttpsFilteringViewModel(
             .mapNotNull { pkgName ->
                 try {
                     val appInfo = pm.getApplicationInfo(pkgName, 0)
-                    val isSelected = if (savedSelected.isEmpty()) {
+                    val isSelected = if (savedSelected == null) {
                         pkgName in curatedBrowsers
                     } else {
                         pkgName in savedSelected
                     }
                     BrowserInfo(
                         packageName = pkgName,
-                        appName = pm.getApplicationLabel(appInfo).toString(),
+                        appName = appInfo.safeLabel(pm),
                         uid = appInfo.uid,
                         icon = try { pm.getApplicationIcon(pkgName) } catch (_: Exception) { null },
                         isSelected = isSelected
@@ -487,7 +366,7 @@ class HttpsFilteringViewModel(
                     null
                 }
             }
-            .sortedBy { it.appName }
+            .sortedBy { it.appName.lowercase() }
     }
 
     private suspend fun persistSelectedBrowsers(browsers: List<BrowserInfo>) {

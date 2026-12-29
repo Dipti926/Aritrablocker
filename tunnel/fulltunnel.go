@@ -79,40 +79,9 @@ func (b *bufferedTun) halt() { close(b.stop) }
 
 var _ io.ReadWriter = (*bufferedTun)(nil)
 
-// ─────────────────────────────────────────────────────────────────────────────
-// fulltunnel.go — dedicated FULL-NETWORK HTTPS-filtering data path.
-//
-// This is a separate, isolated engine mode from the DNS-only / WireGuard
-// modes. Where the legacy path bridges the TUN into the userspace stack
-// through DnsInterceptor + a bounded packetPipe (which deadlocks under
-// real browser load — the inbound queue fills, backpressure stalls every
-// flow), this path hands the TUN fd DIRECTLY to the gVisor stack, exactly
-// as tun2socks is designed to run:
-//
-//	 apps ─► TUN ─► gVisor stack (owns the fd; native flow control)
-//	                 ├─ TCP any        → MITM handler (browser) / passthrough
-//	                 ├─ UDP :53        → engine.ServeDNS (adblock + resolve)
-//	                 ├─ UDP :443 (br)  → drop (force TCP so HTTP/3 can't dodge MITM)
-//	                 └─ UDP other      → protected passthrough
-//
-// One dispatcher owns the TUN, reads AND writes it, so there is no
-// second reader, no pipe, no separate outbound-writer goroutine, and no
-// double-hop bottleneck. The legacy Start()/DnsInterceptor/packetPipe
-// path is left completely untouched and still serves the current modes;
-// StartFull is only entered when the app selects full-network filtering.
-// ─────────────────────────────────────────────────────────────────────────────
-
 // StartFull runs the engine in full-network capture mode. The gVisor
 // stack reads the TUN fd directly and terminates every flow in userspace.
-// StartStackMitm MUST have been called first to initialise the MITM CA +
-// filter. Blocks until Stop() is called.
-//
-// gomobile usage (Kotlin), when full-network HTTPS filtering is on:
-//
-//	engine.setUseTcpStack(true)          // (informational; not used by StartFull)
-//	engine.startStackMitm(certDir)       // CA + filter
-//	engine.setMitmAllowedUIDs(uids)
-//	engine.startFull(fd, protector)      // instead of engine.start(...)
+// Blocks until Stop() is called.
 func (e *Engine) StartFull(fd int, protector SocketProtector) {
 	e.mu.Lock()
 	if e.running {
@@ -126,6 +95,8 @@ func (e *Engine) StartFull(fd int, protector SocketProtector) {
 	// Fresh connection-log dedup set for this session.
 	connLogSeen.Range(func(k, _ any) bool { connLogSeen.Delete(k); return true })
 	uidPackageCache.Range(func(k, _ any) bool { uidPackageCache.Delete(k); return true })
+	mitmQuerySeen.Clear()
+	flowFirewallCache.Clear()
 
 	var protectFn func(fd int) bool
 	if protector != nil {
@@ -135,6 +106,7 @@ func (e *Engine) StartFull(fd int, protector SocketProtector) {
 	e.resolver = NewResolver(protectFn)
 	e.resolver.Configure(ParseProtocol(e.protocol), e.primaryDNS, e.fallbackDNS, e.dohURL)
 	e.resolver.SetODoHRelay(e.odohRelayURL)
+	e.resolver.SetProxyDialer(e.DialProxy)
 
 	certMgr := e.stackCertMgr
 	filter := e.stackMitmFilter
@@ -150,6 +122,10 @@ func (e *Engine) StartFull(fd int, protector SocketProtector) {
 	if client := e.ssClient.Load(); client != nil && client.Config() != nil {
 		client.SetProtectFn(protectFn)
 		logf("StartFull: Shadowsocks outbound active via %s", client.ServerAddress())
+	}
+	if mgr := e.tsManager.Load(); mgr != nil {
+		mgr.SetProtectFn(protectFn)
+		_ = mgr.StartSession("blockads-android")
 	}
 	e.mu.Unlock()
 
@@ -189,7 +165,7 @@ func (e *Engine) StartFull(fd int, protector SocketProtector) {
 	stack.SetUIDResolver(uidr)
 	var tcpHandler TcpFlowHandler
 	if mitmActive {
-		tcpHandler = newMitmTcpHandler(certMgr, filter, e, uidr, protectFn)
+		tcpHandler = newMitmTcpHandler(certMgr, filter, &mitmBlockerAdapter{e}, uidr, protectFn)
 	} else {
 		tcpHandler = newFullPassthroughTcpHandler(e, uidr, protectFn)
 	}
@@ -198,6 +174,24 @@ func (e *Engine) StartFull(fd int, protector SocketProtector) {
 		if flow.serverPort == 53 {
 			handleDNSOverTCP(conn, e)
 			return
+		}
+		if e.isFlowFirewalled(flow, ProtocolTCP) {
+			_ = conn.Close()
+			return
+		}
+		if e.isIPBlocked(flow.serverIP) {
+			e.reportBlockedFlow(flow, ProtocolTCP, "ip_blocklist")
+			_ = conn.Close()
+			return
+		}
+		if flow.serverPort == 443 {
+			if handled, nextConn := trySniProxyRedirectTCP(conn, flow, e, uidr, protectFn); handled {
+				_ = conn.Close()
+				return
+			} else if nextConn != nil {
+				tcpHandler(nextConn)
+				return
+			}
 		}
 		tcpHandler(conn)
 	})
@@ -247,8 +241,30 @@ func newFullTunnelUdpHandler(engine *Engine, filter *MitmFilter, uidr UIDResolve
 			handleDNSOverUDP(conn, engine)
 			return
 		}
-		// Gate -1.6: Ruleset IP rules (e.g. IP-CIDR, REJECT)
-		if engine.IsDomainBlocked(flow.serverIP.String()) {
+		if engine.isFlowFirewalled(flow, ProtocolUDP) {
+			_ = conn.Close()
+			return
+		}
+		// Gate -1.6: Full Ruleset L3/L4/Logic evaluation (IP-CIDR, DST-PORT, NETWORK, UID, AND/OR/NOT, REJECT-DROP)
+		if policy, matched := engine.evaluateFlowRuleset(flow, ProtocolUDP, uidr); policy != "" {
+			if policy == "REJECT" || policy == "REJECT-DROP" {
+				engine.reportBlockedFlow(flow, ProtocolUDP, "custom_rule:"+matched)
+				_ = conn.Close()
+				return
+			}
+			if policy == "DIRECT" {
+				engine.logConnection(flow, ProtocolUDP)
+				relay(conn)
+				return
+			}
+		}
+		if blocked, reason := engine.checkDomainBlockedWithReason(flow.serverIP.String()); blocked {
+			engine.reportBlockedFlow(flow, ProtocolUDP, reason)
+			_ = conn.Close()
+			return
+		}
+		if engine.isIPBlocked(flow.serverIP) {
+			engine.reportBlockedFlow(flow, ProtocolUDP, "ip_blocklist")
 			_ = conn.Close()
 			return
 		}
@@ -259,27 +275,37 @@ func newFullTunnelUdpHandler(engine *Engine, filter *MitmFilter, uidr UIDResolve
 		}
 		engine.logConnection(flow, ProtocolUDP)
 
-		// When Proxy (Shadowsocks, Trojan, VLESS) is active, drop QUIC (UDP 443) so browsers fall back to TCP through the proxy.
-		if (engine.proxyClient.Load() != nil || engine.ssClient.Load() != nil) && flow.serverPort == 443 {
+		// When Proxy (Shadowsocks, Trojan, VLESS) or Tailscale peer routing is active, drop QUIC (UDP 443)
+		// so browsers fall back to TCP through the tunnel.
+		if (engine.proxyClient.Load() != nil || engine.ssClient.Load() != nil || engine.matchTailscalePeer(flow.serverIP)) && flow.serverPort == 443 {
 			_ = conn.Close()
 			return
 		}
 
+		if udpRemote, used, err := engine.dialTailscaleUDP(flow.serverIP, flow.serverPort); used {
+			defer conn.Close()
+			if err != nil {
+				return
+			}
+			defer udpRemote.Close()
+			bidiCopyUDP(conn, udpRemote, udpFlowIdleTimeout)
+			return
+		}
+
 		// Browser QUIC (UDP 443): drop to force TCP TLS for MITM — ONLY
-		// when HTTP/3 filtering is enabled from the UI. Default off →
-		// relay QUIC so pages load fully. DNS-level blocking still applies
-		// either way.
-		if engine.quicDrop.Load() && flow.serverPort == 443 {
-			if filter != nil && filter.HasAllowedUIDs() {
-				uid := resolveFlowUID(uidr, ProtocolUDP, flow)
-				if uid == UIDUnknown || filter.IsUIDAllowed(uid) {
-					_ = conn.Close()
-					return
-				}
-			} else {
+		// when MITM is active and HTTP/3 filtering is enabled from the UI.
+		// Default off → relay QUIC so pages load fully. DNS-level blocking
+		// still applies either way.
+		if engine.quicDrop.Load() && filter != nil && filter.HasAllowedUIDs() && flow.serverPort == 443 {
+			uid := resolveFlowUID(uidr, ProtocolUDP, flow)
+			if uid != UIDUnknown && filter.IsUIDAllowed(uid) {
 				_ = conn.Close()
 				return
 			}
+		}
+		if flow.serverPort == 443 && engine.shouldDropQuicForSniProxy(uidr, flow) {
+			_ = conn.Close()
+			return
 		}
 		relay(conn)
 	}
@@ -309,18 +335,32 @@ func newFullPassthroughTcpHandler(engine *Engine, uidr UIDResolver, protectFn fu
 		}
 		// Gate -1.5: Hardcoded DoH Direct-IP (port 443) - close to force fallback if DoH/DoT blocking is enabled
 		if engine.IsDoHBlockingEnabled() && flow.serverPort == 443 && isKnownPublicDoHIP(flow.serverIP) {
+			engine.reportBlockedFlow(flow, ProtocolTCP, "doh")
 			return
 		}
-		// Gate -1.6: Ruleset IP rules (e.g. IP-CIDR, REJECT)
-		if engine.IsDomainBlocked(flow.serverIP.String()) {
-			return
+		// Gate -1.6: Full Ruleset L3/L4/Logic evaluation (IP-CIDR, DST-PORT, NETWORK, UID, AND/OR/NOT, REJECT-DROP)
+		forceDirect := false
+		if policy, matched := engine.evaluateFlowRuleset(flow, ProtocolTCP, uidr); policy != "" {
+			if policy == "REJECT" || policy == "REJECT-DROP" {
+				engine.reportBlockedFlow(flow, ProtocolTCP, "custom_rule:"+matched)
+				return
+			}
+			if policy == "DIRECT" {
+				forceDirect = true
+			}
+		}
+		if !forceDirect {
+			if blocked, reason := engine.checkDomainBlockedWithReason(flow.serverIP.String()); blocked {
+				engine.reportBlockedFlow(flow, ProtocolTCP, reason)
+				return
+			}
 		}
 		// Gate -1.7: WebRTC STUN/TURN over TCP (ports 3478, 5349)
 		if engine.blockWebRTC.Load() && (flow.serverPort == 3478 || flow.serverPort == 5349) {
 			return
 		}
 		engine.logConnection(flow, ProtocolTCP)
-		relayDirectFromFlow(conn, flow, engine, protectFn)
+		relayDirectFromFlow(conn, flow, engine, protectFn, forceDirect)
 	}
 }
 
@@ -330,15 +370,17 @@ func isStunPort(port int) bool {
 	return port == 3478 || port == 5349 || (port >= 19302 && port <= 19309)
 }
 
-func relayDirectFromFlow(clientConn net.Conn, flow flowID, engine *Engine, protectFn func(fd int) bool) {
-	if remote, used, err := engine.DialProxy(flow.serverIP, flow.serverPort); used {
-		if err != nil {
-			logf("[FullTunnel] proxy dial %s:%d failed: %v", flow.serverIP, flow.serverPort, err)
+func relayDirectFromFlow(clientConn net.Conn, flow flowID, engine *Engine, protectFn func(fd int) bool, forceDirect bool) {
+	if !forceDirect {
+		if remote, used, err := engine.DialProxy(flow.serverIP, flow.serverPort); used {
+			if err != nil {
+				logf("[FullTunnel] proxy dial %s:%d failed: %v", flow.serverIP, flow.serverPort, err)
+				return
+			}
+			defer remote.Close()
+			bidiCopyFlow(clientConn, remote)
 			return
 		}
-		defer remote.Close()
-		bidiCopyFlow(clientConn, remote)
-		return
 	}
 
 	dialer := &net.Dialer{

@@ -61,7 +61,11 @@ class SubscriptionManager(
         appPrefs.removeDuplicateWgProfiles()
 
         appPrefs.setActiveProxyType(AppPreferences.PROXY_TYPE_SHADOWSOCKS)
-        appPrefs.setRoutingMode(AppPreferences.ROUTING_MODE_PROXY_VPN)
+        if (appPrefs.getRoutingModeSnapshot() == AppPreferences.ROUTING_MODE_ROOT) {
+            appPrefs.setRootOutboundProxyEnabled(true)
+        } else {
+            appPrefs.setRoutingMode(AppPreferences.ROUTING_MODE_PROXY_VPN)
+        }
 
         Pair(subscription, parsed)
     }

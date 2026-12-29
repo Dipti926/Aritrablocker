@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,9 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import app.pwhs.blockads.ui.component.LocalFloatingBottomBarPadding
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,10 +83,12 @@ fun FilterDetailScreen(
             filterId
         )
     },
+    showBackButton: Boolean = true,
     onNavigateBack: () -> Unit = { }
 ) {
     val filter by viewModel.filter.collectAsStateWithLifecycle()
     val blockedCount by viewModel.blockedCount.collectAsStateWithLifecycle()
+    val ruleBreakdown by viewModel.ruleBreakdown.collectAsStateWithLifecycle()
     val testDomainQuery by viewModel.testDomainQuery.collectAsStateWithLifecycle()
     val testDomainResult by viewModel.testDomainResult.collectAsStateWithLifecycle()
     val isTestingDomain by viewModel.isTestingDomain.collectAsStateWithLifecycle()
@@ -105,25 +108,57 @@ fun FilterDetailScreen(
 
     Scaffold(
         modifier = modifier,
+        contentWindowInsets = if (showBackButton) androidx.compose.material3.ScaffoldDefaults.contentWindowInsets else androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
-                title = {
+            if (showBackButton) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            filter?.name ?: "",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    windowInsets = TopAppBarDefaults.windowInsets,
+                    navigationIcon = {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back"
+                            )
+                        }
+                    },
+                    actions = {
+                        if (filter?.isBuiltIn == false) {
+                            IconButton(onClick = { viewModel.openEditDialog() }) {
+                                Icon(
+                                    Icons.Default.Edit,
+                                    contentDescription = "Edit"
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    )
+                )
+            } else if (filter != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        filter?.name ?: "",
+                        text = filter?.name ?: "",
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
-                },
-                actions = {
                     if (filter?.isBuiltIn == false) {
                         IconButton(onClick = { viewModel.openEditDialog() }) {
                             Icon(
@@ -132,11 +167,8 @@ fun FilterDetailScreen(
                             )
                         }
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
-            )
+                }
+            }
         }
     ) { innerPadding ->
         val f = filter
@@ -161,6 +193,7 @@ fun FilterDetailScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(bottom = 24.dp + LocalFloatingBottomBarPadding.current),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Filter info card
@@ -187,13 +220,9 @@ fun FilterDetailScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Medium
                             )
-                            Switch(
+                            LiquidGlassSwitch(
                                 checked = f.isEnabled,
                                 onCheckedChange = { viewModel.toggleFilter() },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = MaterialTheme.colorScheme.primary
-                                )
                             )
                         }
 
@@ -230,11 +259,15 @@ fun FilterDetailScreen(
                         }
 
                         // Stats
-                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            if (f.domainCount > 0) {
+                        val displayRuleCount = if (ruleBreakdown.totalRules > 0) ruleBreakdown.totalRules else f.domainCount
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            if (displayRuleCount > 0) {
                                 Column {
                                     Text(
-                                        formatCount(f.domainCount),
+                                        formatCount(displayRuleCount),
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.primary
@@ -401,6 +434,13 @@ fun FilterDetailScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Rule Breakdown section
+            if (ruleBreakdown.items.isNotEmpty()) {
+                item {
+                    FilterRuleBreakdownCard(breakdown = ruleBreakdown)
                 }
             }
 

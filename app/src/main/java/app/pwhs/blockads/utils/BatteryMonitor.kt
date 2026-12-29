@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.PowerManager
 import timber.log.Timber
 
 /**
@@ -87,6 +88,13 @@ class BatteryMonitor(private val context: Context) {
         return batteryStatus?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
     }
 
+    fun isLowBatteryOrPowerSave(thresholdPercent: Int = 15): Boolean {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (powerManager?.isPowerSaveMode == true) return true
+        val level = getBatteryLevel()
+        return !isCharging() && level in 0..thresholdPercent
+    }
+
     /**
      * Get battery status information as a formatted string
      */
@@ -105,11 +113,7 @@ class BatteryMonitor(private val context: Context) {
      * Log current battery status
      */
     fun logBatteryStatus() {
-        val info = getBatteryInfo()
-        Timber.d(
-            "%snull", "Battery Status: ${info.level}%, Charging: ${info.isCharging}, " +
-                    "Method: ${info.chargingMethod}, Health: ${info.health}, "
-        )
+        Timber.d(getBatteryInfo().toString())
     }
 
     private fun getBatteryStatus(): Intent? {

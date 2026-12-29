@@ -41,6 +41,9 @@ data class LogsKey(
 data class FilterDetailKey(val filterId: Long) : NavKey
 
 @Serializable
+data object FilterOverlapKey : NavKey
+
+@Serializable
 data object AboutKey : NavKey
 
 @Serializable
@@ -50,7 +53,13 @@ data object AppManagementKey : NavKey
 data object TrustedNetworksKey : NavKey
 
 @Serializable
-data object AppearanceKey : NavKey
+data object AppearanceThemeKey : NavKey
+
+@Serializable
+data object AppearanceNavigationKey : NavKey
+
+@Serializable
+data object AppearanceLanguageKey : NavKey
 
 @Serializable
 data object DomainRulesKey : NavKey
@@ -62,13 +71,25 @@ data object WireGuardImportKey : NavKey
 data object ProxyVpnKey : NavKey
 
 @Serializable
-data class WireGuardEditKey(val profileId: String) : NavKey
+data object ProtonVpnKey : NavKey
+
+@Serializable
+data class WireGuardEditKey(val profileId: String? = null) : NavKey
 
 @Serializable
 data class ProxyEditKey(val profileId: String? = null) : NavKey
 
 @Serializable
 data object HttpsFilteringKey : NavKey
+
+@Serializable
+data object HttpsDebugLogsKey : NavKey
+
+@Serializable
+data object HttpsSettingsKey : NavKey
+
+@Serializable
+data object HttpsSkippedDomainsKey : NavKey
 
 @Serializable
 data class BrowserKey(val initialUrl: String = "https://m.youtube.com") : NavKey
@@ -83,4 +104,16 @@ data object CertInstallationWizardKey : NavKey
 data object GeoIpKey : NavKey
 
 @Serializable
+data object AiShieldKey : NavKey
+
+@Serializable
 data object VpnSettingsKey : NavKey
+
+@Serializable
+data object TailscaleKey : NavKey
+
+@Serializable
+data object FirewallSettingsKey : NavKey
+
+@Serializable
+data object UpdatesKey : NavKey

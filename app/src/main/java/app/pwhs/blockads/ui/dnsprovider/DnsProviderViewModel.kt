@@ -10,6 +10,8 @@ import app.pwhs.blockads.data.entities.DnsProtocol
 import app.pwhs.blockads.data.entities.DnsProvider
 import app.pwhs.blockads.data.entities.DnsProviders
 import app.pwhs.blockads.service.ServiceController
+import app.pwhs.blockads.utils.AnalyticsTracker
+import app.pwhs.blockads.utils.DnsBrandResolver
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,14 +23,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-import app.pwhs.blockads.data.dao.ConfigDao
-import app.pwhs.blockads.utils.ConfigRuleHelper
 import timber.log.Timber
 
 class DnsProviderViewModel(
     private val appPrefs: AppPreferences,
-    application: Application,
-    private val configDao: ConfigDao? = null
+    application: Application
 ) : AndroidViewModel(application) {
 
     private val _effects = MutableSharedFlow<DnsProviderUiEffect>(extraBufferCapacity = 1)
@@ -70,7 +69,11 @@ class DnsProviderViewModel(
                 (providerId == null && DnsProviders.getByIp(upstream) == null)
 
         val activeProvider = if (isCustom) null else DnsProviders.getById(providerId ?: "")
-        val providerName = activeProvider?.name ?: if (isCustom) "Custom DNS" else "System Default"
+        val customBrand = if (isCustom) DnsBrandResolver.resolve(doh, upstream) else null
+        val providerName = activeProvider?.name
+            ?: customBrand?.name
+            ?: if (isCustom) "Custom DNS" else "System Default"
+        val providerIconRes = activeProvider?.iconRes ?: customBrand?.iconRes
 
         val endpoint = when (protocol) {
             DnsProtocol.DOH, DnsProtocol.ODOH -> doh
@@ -93,6 +96,7 @@ class DnsProviderViewModel(
             selectedCategory = category,
             selectedProviderId = if (isCustom) null else providerId,
             activeProviderName = providerName,
+            activeProviderIconRes = providerIconRes,
             activeProtocol = protocol,
             activeEndpoint = endpoint,
             upstreamDns = upstream,
@@ -133,36 +137,38 @@ class DnsProviderViewModel(
             appPrefs.setDnsProviderId(provider.id)
             appPrefs.setUpstreamDns(provider.ipAddress)
 
-            if (provider.odohRelayUrl != null && provider.dohUrl != null) {
-                appPrefs.setDnsProtocol(DnsProtocol.ODOH)
+            val resolvedProtocol = if (provider.odohRelayUrl != null && provider.dohUrl != null) {
                 appPrefs.setDohUrl(provider.dohUrl)
                 appPrefs.setOdohRelayUrl(provider.odohRelayUrl)
+                DnsProtocol.ODOH
             } else if (provider.dohUrl != null) {
                 if (app.pwhs.blockads.utils.DnsStampParser.isStamp(provider.dohUrl)) {
                     val parsed = app.pwhs.blockads.utils.DnsStampParser.parse(provider.dohUrl)
                     if (parsed != null) {
-                        appPrefs.setDnsProtocol(parsed.protocol)
                         appPrefs.setDohUrl(parsed.url)
                         if (parsed.serverAddr.isNotBlank()) {
                             appPrefs.setUpstreamDns(parsed.serverAddr)
                         }
+                        parsed.protocol
                     } else {
-                        appPrefs.setDnsProtocol(DnsProtocol.DOH)
                         appPrefs.setDohUrl(provider.dohUrl)
+                        DnsProtocol.DOH
                     }
                 } else if (provider.dohUrl.startsWith("quic://", ignoreCase = true)) {
-                    appPrefs.setDnsProtocol(DnsProtocol.DOQ)
                     appPrefs.setDohUrl(provider.dohUrl)
+                    DnsProtocol.DOQ
                 } else if (provider.dohUrl.startsWith("h3://", ignoreCase = true)) {
-                    appPrefs.setDnsProtocol(DnsProtocol.DOH3)
                     appPrefs.setDohUrl(provider.dohUrl)
+                    DnsProtocol.DOH3
                 } else {
-                    appPrefs.setDnsProtocol(DnsProtocol.DOH)
                     appPrefs.setDohUrl(provider.dohUrl)
+                    DnsProtocol.DOH
                 }
             } else {
-                appPrefs.setDnsProtocol(DnsProtocol.PLAIN)
+                DnsProtocol.PLAIN
             }
+            appPrefs.setDnsProtocol(resolvedProtocol)
+            AnalyticsTracker.trackDnsProtocolSelected(resolvedProtocol.name)
 
             val currentFallback = appPrefs.fallbackDns.first()
             if (currentFallback.isNotBlank() && currentFallback == provider.ipAddress) {
@@ -177,8 +183,6 @@ class DnsProviderViewModel(
                     }
                 appPrefs.setFallbackDns(fallbackIp)
             }
-            val servers = listOfNotNull(provider.ipAddress.takeIf { it.isNotBlank() }, DnsProviders.getSecondaryIp(provider)?.takeIf { it.isNotBlank() })
-            syncToActiveProfile(servers)
             restartService()
         }
     }
@@ -265,26 +269,11 @@ class DnsProviderViewModel(
                     appPrefs.setUpstreamDns(parsedHost)
                 }
             }
-            val customServers = listOfNotNull(parsedHost.takeIf { it.isNotBlank() }, currentFallback.takeIf { it.isNotBlank() })
-            syncToActiveProfile(customServers)
             _showCustomSheet.value = false
             restartService()
         }
     }
 
-    private suspend fun syncToActiveProfile(servers: List<String>) {
-        if (configDao == null || servers.isEmpty()) return
-        try {
-            val active = configDao.getActive() ?: return
-            val updated = ConfigRuleHelper.updateDnsSection(active.content, servers)
-            if (updated != active.content) {
-                configDao.update(active.copy(content = updated))
-                Timber.d("Active profile [dns] synced from DNS screen: $servers")
-            }
-        } catch (e: Exception) {
-            Timber.w(e, "Failed to sync DNS server to active profile")
-        }
-    }
 
     private fun saveFallbackDns(dns: String) {
         val trimmed = dns.trim()

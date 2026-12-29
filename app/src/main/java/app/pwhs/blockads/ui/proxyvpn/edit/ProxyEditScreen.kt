@@ -2,15 +2,27 @@ package app.pwhs.blockads.ui.proxyvpn.edit
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -27,15 +39,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import android.content.ClipData
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.component.rememberIsExpandedLayout
 import app.pwhs.blockads.data.entities.ProxyProtocol
+import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -48,9 +64,15 @@ fun ProxyEditScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     val copiedMsg = stringResource(R.string.proxy_link_copied)
     val savedMsgFormat = stringResource(R.string.proxy_save_success)
+
+    val readClipboard: () -> String = {
+        clipboard.nativeClipboard.primaryClip
+            ?.getItemAt(0)?.text?.toString().orEmpty()
+    }
 
     LaunchedEffect(profileId) {
         viewModel.onIntent(ProxyEditIntent.Load(profileId))
@@ -91,11 +113,16 @@ fun ProxyEditScreen(
                     }
                 },
                 actions = {
-                    if (state.shareLink.isNotEmpty()) {
+                    if (state.shareLink.isNotEmpty() || state.server.isNotBlank()) {
                         IconButton(
                             onClick = {
-                                clipboardManager.setText(AnnotatedString(state.shareLink))
-                                viewModel.onIntent(ProxyEditIntent.Load(state.profileId))
+                                val link = viewModel.currentShareLink()
+                                if (link.isNotEmpty()) {
+                                    clipboard.nativeClipboard.setPrimaryClip(
+                                        ClipData.newPlainText("proxy_link", link)
+                                    )
+                                    scope.launch { snackbarHostState.showSnackbar(copiedMsg) }
+                                }
                             }
                         ) {
                             Icon(
@@ -111,6 +138,7 @@ fun ProxyEditScreen(
                         Text(
                             text = stringResource(R.string.wireguard_action_save),
                             style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -122,82 +150,220 @@ fun ProxyEditScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
             if (state.isLoading) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                return@Box
+                return@BoxWithConstraints
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                item {
-                    SectionHeader(stringResource(R.string.proxy_field_protocol))
-                    ProtocolSelector(
-                        selectedProtocol = state.protocol,
-                        onProtocolSelect = { viewModel.onIntent(ProxyEditIntent.SetProtocol(it)) }
-                    )
-                }
+            val hasTransport = state.protocol == ProxyProtocol.VLESS ||
+                state.protocol == ProxyProtocol.VMESS ||
+                state.protocol == ProxyProtocol.TROJAN
+            val hasTls = state.security != "none" &&
+                state.protocol != ProxyProtocol.SHADOWSOCKS &&
+                state.protocol != ProxyProtocol.SOCKS5 &&
+                state.protocol != ProxyProtocol.SOCKS4 &&
+                state.protocol != ProxyProtocol.HTTP &&
+                state.protocol != ProxyProtocol.SSH
 
-                item {
-                    SectionHeader(stringResource(R.string.proxy_section_basic))
-                    BasicConfigCard(
-                        state = state,
-                        onIntent = viewModel::onIntent
-                    )
-                }
+            if (rememberIsExpandedLayout(maxWidth)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (state.isNew) {
+                            ProxyQuickImportCard(
+                                onPasteLink = {
+                                    viewModel.onIntent(ProxyEditIntent.ImportFromLink(readClipboard()))
+                                }
+                            )
+                        }
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_field_protocol),
+                            icon = Icons.Default.Hub
+                        )
+                        ProtocolSelector(
+                            selectedProtocol = state.protocol,
+                            onProtocolSelect = { viewModel.onIntent(ProxyEditIntent.SetProtocol(it)) },
+                            useFlowLayout = true
+                        )
 
-                item {
-                    SectionHeader(stringResource(R.string.proxy_section_credentials))
-                    CredentialsCard(
-                        state = state,
-                        onIntent = viewModel::onIntent
-                    )
-                }
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_basic),
+                            icon = Icons.Default.Dns
+                        )
+                        BasicConfigCard(
+                            state = state,
+                            onIntent = viewModel::onIntent
+                        )
 
-                val hasTransport = state.protocol == ProxyProtocol.VLESS ||
-                    state.protocol == ProxyProtocol.VMESS ||
-                    state.protocol == ProxyProtocol.TROJAN
-                if (hasTransport) {
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_credentials),
+                            icon = Icons.Default.Key
+                        )
+                        CredentialsCard(
+                            state = state,
+                            onIntent = viewModel::onIntent,
+                            onReadClipboard = readClipboard
+                        )
+
+                        Spacer(modifier = Modifier.height(32.dp))
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (hasTransport) {
+                            SectionHeader(
+                                title = stringResource(R.string.proxy_section_transport),
+                                icon = Icons.Default.SwapHoriz
+                            )
+                            TransportCard(
+                                state = state,
+                                onIntent = viewModel::onIntent
+                            )
+                        }
+
+                        if (hasTls) {
+                            SectionHeader(
+                                title = stringResource(R.string.proxy_section_tls),
+                                icon = Icons.Default.Shield
+                            )
+                            TlsRealityCard(
+                                state = state,
+                                onIntent = viewModel::onIntent,
+                                onReadClipboard = readClipboard
+                            )
+                        }
+
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_advanced),
+                            icon = Icons.Default.Code
+                        )
+                        RawJsonCard(
+                            isRawMode = state.isRawJsonMode,
+                            rawJson = state.rawJson,
+                            error = state.errors[ProxyEditViewModel.KEY_JSON],
+                            onToggle = { viewModel.onIntent(ProxyEditIntent.ToggleRawJsonMode(it)) },
+                            onChangeJson = { viewModel.onIntent(ProxyEditIntent.SetRawJson(it)) }
+                        )
+
+                        Spacer(modifier = Modifier.height(32.dp))
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (state.isNew) {
+                        item {
+                            ProxyQuickImportCard(
+                                onPasteLink = {
+                                    viewModel.onIntent(ProxyEditIntent.ImportFromLink(readClipboard()))
+                                }
+                            )
+                        }
+                    }
+
                     item {
-                        SectionHeader(stringResource(R.string.proxy_section_transport))
-                        TransportCard(
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_field_protocol),
+                            icon = Icons.Default.Hub
+                        )
+                        ProtocolSelector(
+                            selectedProtocol = state.protocol,
+                            onProtocolSelect = { viewModel.onIntent(ProxyEditIntent.SetProtocol(it)) }
+                        )
+                    }
+
+                    item {
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_basic),
+                            icon = Icons.Default.Dns
+                        )
+                        BasicConfigCard(
                             state = state,
                             onIntent = viewModel::onIntent
                         )
                     }
-                }
 
-                val hasTls = state.security != "none" && state.protocol != ProxyProtocol.SHADOWSOCKS
-                if (hasTls) {
                     item {
-                        SectionHeader(stringResource(R.string.proxy_section_tls))
-                        TlsRealityCard(
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_credentials),
+                            icon = Icons.Default.Key
+                        )
+                        CredentialsCard(
                             state = state,
-                            onIntent = viewModel::onIntent
+                            onIntent = viewModel::onIntent,
+                            onReadClipboard = readClipboard
                         )
                     }
-                }
 
-                item {
-                    SectionHeader(stringResource(R.string.proxy_section_advanced))
-                    RawJsonCard(
-                        isRawMode = state.isRawJsonMode,
-                        rawJson = state.rawJson,
-                        error = state.errors[ProxyEditViewModel.KEY_JSON],
-                        onToggle = { viewModel.onIntent(ProxyEditIntent.ToggleRawJsonMode(it)) },
-                        onChangeJson = { viewModel.onIntent(ProxyEditIntent.SetRawJson(it)) }
-                    )
-                }
+                    if (hasTransport) {
+                        item {
+                            SectionHeader(
+                                title = stringResource(R.string.proxy_section_transport),
+                                icon = Icons.Default.SwapHoriz
+                            )
+                            TransportCard(
+                                state = state,
+                                onIntent = viewModel::onIntent
+                            )
+                        }
+                    }
 
-                item {
-                    Spacer(modifier = Modifier.height(48.dp))
+                    if (hasTls) {
+                        item {
+                            SectionHeader(
+                                title = stringResource(R.string.proxy_section_tls),
+                                icon = Icons.Default.Shield
+                            )
+                            TlsRealityCard(
+                                state = state,
+                                onIntent = viewModel::onIntent,
+                                onReadClipboard = readClipboard
+                            )
+                        }
+                    }
+
+                    item {
+                        SectionHeader(
+                            title = stringResource(R.string.proxy_section_advanced),
+                            icon = Icons.Default.Code
+                        )
+                        RawJsonCard(
+                            isRawMode = state.isRawJsonMode,
+                            rawJson = state.rawJson,
+                            error = state.errors[ProxyEditViewModel.KEY_JSON],
+                            onToggle = { viewModel.onIntent(ProxyEditIntent.ToggleRawJsonMode(it)) },
+                            onChangeJson = { viewModel.onIntent(ProxyEditIntent.SetRawJson(it)) }
+                        )
+                    }
+
+                    item {
+                        Spacer(modifier = Modifier.height(48.dp))
+                    }
                 }
             }
         }

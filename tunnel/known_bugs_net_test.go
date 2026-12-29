@@ -30,11 +30,9 @@ func spinUntilRunning(e *Engine) {
 	}
 }
 
-// Every relayed UDP flow holds two goroutines and a protected socket
-// with no idle timeout, and bidiCopyFlow's upstream read never unblocks, so
-// the flows outlive Stop as well.
+// Every relayed UDP flow uses a rolling idle timeout so idle flows
+// release their goroutines and socket FDs promptly.
 func TestIdleUDPFlowsReleased(t *testing.T) {
-	t.Skip("known bug: UDP passthrough flows never time out and survive Stop (2 goroutines + 1 fd each)")
 	if testing.Short() {
 		t.Skip("waits for idle flows to be reaped")
 	}
@@ -145,19 +143,9 @@ func TestMmapSwapUnderReaders(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMmapSwapChild$", "-test.v", "-test.count=1")
 			cmd.Env = append(os.Environ(), mmapChildEnv+"="+scenario)
 			out, err := cmd.CombinedOutput()
-			if err == nil {
-				return
+			if err != nil {
+				t.Fatalf("child failed during mmap swap (%s): %v\n%s", scenario, err, lastLines(string(out), 30))
 			}
-			tail := string(out)
-			// Unmapped or truncated under a reader, a trie lookup faults
-			// (SIGSEGV/SIGBUS), panics on the buffer Close just nil'ed, or
-			// trips the race detector.
-			for _, marker := range []string{"SIGSEGV", "SIGBUS", "unexpected fault address", "panic: runtime error", "DATA RACE"} {
-				if strings.Contains(tail, marker) {
-					t.Skipf("known bug: %s: readers hit %q while filters were unmapped/truncated", scenario, marker)
-				}
-			}
-			t.Fatalf("child failed without a known mmap-swap crash signature: %v\n%s", err, lastLines(tail, 30))
 		})
 	}
 }

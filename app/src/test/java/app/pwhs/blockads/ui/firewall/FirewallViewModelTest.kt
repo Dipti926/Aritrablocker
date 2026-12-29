@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.pwhs.blockads.data.dao.FirewallRuleDao
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.entities.FirewallRule
+import app.pwhs.blockads.service.FirewallPromptManager
 import app.pwhs.blockads.service.ServiceController
 import app.pwhs.blockads.ui.MainDispatcherRule
 import app.pwhs.blockads.ui.awaitUntil
@@ -44,7 +45,9 @@ class FirewallViewModelTest {
     private val enabled = MutableStateFlow(false)
     private val appPrefs: AppPreferences = mockk(relaxed = true) {
         every { firewallEnabled } returns enabled
+        every { firewallPromptEnabled } returns flowOf(false)
     }
+    private val promptManager: FirewallPromptManager = mockk(relaxed = true)
     private val rules = MutableStateFlow(listOf(FirewallRule(id = 1, packageName = "com.user")))
     private val dao: FirewallRuleDao = mockk(relaxed = true) {
         every { getAll() } returns rules
@@ -64,7 +67,7 @@ class FirewallViewModelTest {
     fun tearDown() = unmockkAll()
 
     private fun loadedVm(): FirewallViewModel {
-        val vm = FirewallViewModel(appPrefs, dao, app)
+        val vm = FirewallViewModel(appPrefs, dao, promptManager, app)
         awaitUntil(message = "apps loaded") { !vm.isLoading.value }
         return vm
     }
@@ -78,6 +81,53 @@ class FirewallViewModelTest {
         assertEquals(listOf("com.user"), vm.firewallRules.value.map { it.packageName })
         assertEquals(1, vm.enabledCount.value)
         assertEquals(listOf("com.other", "android.sys", "com.user"), vm.installedApps.value.map { it.packageName })
+    }
+
+    @Test
+    fun `firewall list shows a rule off when it blocks neither network`() {
+        val state = FirewallUiState(
+            rulesMap = mapOf(
+                "com.user" to FirewallRule(
+                    packageName = "com.user",
+                    blockWifi = false,
+                    blockMobileData = false,
+                    isEnabled = true
+                )
+            )
+        )
+
+        assertEquals(false, state.isBlocked("com.user"))
+    }
+
+    @Test
+    fun `config defaults are off when app has no active firewall rule`() {
+        assertEquals(false to false, initialFirewallNetworkFlags(null))
+        assertEquals(
+            false to false,
+            initialFirewallNetworkFlags(
+                FirewallRule(
+                    packageName = "com.user",
+                    blockWifi = true,
+                    blockMobileData = true,
+                    isEnabled = false
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `config defaults preserve selected networks for an active firewall rule`() {
+        assertEquals(
+            true to false,
+            initialFirewallNetworkFlags(
+                FirewallRule(
+                    packageName = "com.user",
+                    blockWifi = true,
+                    blockMobileData = false,
+                    isEnabled = true
+                )
+            )
+        )
     }
 
     @Test
@@ -99,6 +149,24 @@ class FirewallViewModelTest {
         coVerify { dao.deleteByPackageName("com.user") }
         coVerify { dao.insert(FirewallRule(packageName = "com.other")) }
         verify(exactly = 2) { ServiceController.requestRestart(any()) }
+    }
+
+    @Test
+    fun `turning on an app with no selected network restores default network blocks`() {
+        val existing = FirewallRule(
+            id = 7,
+            packageName = "com.user",
+            blockWifi = false,
+            blockMobileData = false,
+            isEnabled = true
+        )
+        coEvery { dao.getByPackageName("com.user") } returns existing
+
+        loadedVm().toggleAppFirewall("com.user")
+
+        coVerify {
+            dao.insert(existing.copy(blockWifi = true, blockMobileData = true, isEnabled = true))
+        }
     }
 
     @Test
@@ -143,7 +211,7 @@ class FirewallViewModelTest {
         }
         val ctx = mockk<Context>(relaxed = true) { every { packageManager } returns pm }
         val failingApp = mockk<Application>(relaxed = true) { every { applicationContext } returns ctx }
-        val vm = FirewallViewModel(appPrefs, dao, failingApp)
+        val vm = FirewallViewModel(appPrefs, dao, promptManager, failingApp)
         awaitUntil(timeoutMs = 2_000, message = "loading cleared") { !vm.isLoading.value }
     }
 }

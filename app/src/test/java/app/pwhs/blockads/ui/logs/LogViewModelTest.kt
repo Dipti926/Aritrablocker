@@ -18,9 +18,14 @@ import app.pwhs.blockads.ui.FakeWhitelistDomainDao
 import app.pwhs.blockads.ui.MainDispatcherRule
 import app.pwhs.blockads.ui.event.UiEvent
 import app.pwhs.blockads.ui.keepHot
+import app.pwhs.blockads.ui.logs.data.BlockSource
 import app.pwhs.blockads.ui.logs.data.LogFilterStatus
+import app.pwhs.blockads.ui.logs.data.LogGrouping
 import app.pwhs.blockads.ui.logs.data.TimeRange
 import app.pwhs.blockads.ui.settle
+import app.pwhs.blockads.utils.APP_FILTER_UNKNOWN
+import app.pwhs.blockads.utils.extractFaviconRootDomain
+import app.pwhs.blockads.utils.splitDomainForDisplay
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -72,6 +77,7 @@ class LogViewModelTest {
             sinceArgs += secondArg<Long>(); since(secondArg<Long>()).map { rows -> rows.filter { it.blockedBy == firstArg() } }
         }
         every { getDistinctAppNames() } returns flowOf(listOf("Chrome"))
+        every { getDistinctAppPackages() } returns flowOf(emptyList())
     }
     private val filterListDao: FilterListDao = mockk(relaxed = true) {
         every { getAll() } returns flowOf(listOf(FilterList(id = 7, name = "EasyList", url = "u")))
@@ -82,6 +88,7 @@ class LogViewModelTest {
     private val recordLogs = MutableStateFlow(true)
     private val appPrefs: AppPreferences = mockk(relaxed = true) {
         every { recordDnsLogs } returns recordLogs
+        every { logRetentionDays } returns flowOf(0)
     }
 
     private val vm by lazy { LogViewModel(dnsLogDao, filterListDao, whitelistDao, ruleDao, repo, appPrefs, app) { now } }
@@ -203,10 +210,11 @@ class LogViewModelTest {
 
     @Test
     fun `whitelisting lowercases, reloads and refuses duplicates`() = runTest {
-        vm.events.test {
+        vm.undoEvents.test {
             vm.addToWhitelist("  Ads.Example ")
-            assertEquals(UiEvent.ToastRes(R.string.log_whitelisted, listOf(": ads.example")), awaitItem())
-
+            assertEquals(LogUndoEvent.Whitelisted("ads.example"), awaitItem())
+        }
+        vm.events.test {
             vm.addToWhitelist("ADS.example")
             assertEquals(UiEvent.ToastRes(R.string.log_already_whitelisted), awaitItem())
         }
@@ -216,9 +224,9 @@ class LogViewModelTest {
 
     @Test
     fun `blocking from the log adds one lowercased block rule`() = runTest {
-        vm.events.test {
+        vm.undoEvents.test {
             vm.addToCustomBlockRules(" Ads.Example ")
-            assertEquals(UiEvent.ToastRes(R.string.rule_added), awaitItem())
+            assertEquals(LogUndoEvent.Blocked("ads.example"), awaitItem())
         }
         assertEquals(listOf("||ads.example^" to RuleType.BLOCK), ruleDao.rules.value.map { it.rule to it.ruleType })
         coVerify(exactly = 1) { repo.loadCustomRules() }
@@ -325,5 +333,171 @@ class LogViewModelTest {
     fun `selection mode starts off`() {
         assertFalse(vm.selectionMode.value)
         verify(exactly = 0) { dnsLogDao.getAllSince(any()) }
+    }
+
+    @Test
+    fun `block source filter selects single source on first tap and multi-selects on subsequent taps`() = runTest {
+        table.value = listOf(
+            entry(1, "firewall.com", true, by = FilterListRepository.BLOCK_REASON_FIREWALL),
+            entry(2, "ad.com", true, by = "7"),
+            entry(3, "custom.com", true, by = FilterListRepository.BLOCK_REASON_CUSTOM_RULE),
+            entry(4, "allowed.com", false, by = "")
+        )
+        keepHot(vm.logs, vm.selectedBlockSources, vm.uiState)
+        vm.setFilterStatus(LogFilterStatus.BLOCKED)
+        assertEquals(listOf(1L, 2L, 3L), vm.logs.value.map { it.id })
+
+        // First tap from "All" selects ONLY FIREWALL (1-tap filter!)
+        vm.toggleBlockSource(BlockSource.FIREWALL)
+        assertEquals(setOf(BlockSource.FIREWALL), vm.selectedBlockSources.value)
+        assertEquals(listOf(1L), vm.logs.value.map { it.id })
+
+        // Tapping a second source adds it (multi-select)
+        vm.toggleBlockSource(BlockSource.CUSTOM_RULE)
+        assertEquals(setOf(BlockSource.FIREWALL, BlockSource.CUSTOM_RULE), vm.selectedBlockSources.value)
+        assertEquals(listOf(1L, 3L), vm.logs.value.map { it.id })
+
+        // Switching to ALL tab does not silently hide other blocked sources
+        vm.setFilterStatus(LogFilterStatus.ALL)
+        assertEquals(listOf(1L, 2L, 3L, 4L), vm.logs.value.map { it.id })
+
+        // Back on BLOCKED tab, deselecting down to empty snaps back to All sources
+        vm.setFilterStatus(LogFilterStatus.BLOCKED)
+        vm.toggleBlockSource(BlockSource.FIREWALL)
+        assertEquals(setOf(BlockSource.CUSTOM_RULE), vm.selectedBlockSources.value)
+        vm.toggleBlockSource(BlockSource.CUSTOM_RULE)
+        assertEquals(BlockSource.entries.toSet(), vm.selectedBlockSources.value)
+        assertEquals(listOf(1L, 2L, 3L), vm.logs.value.map { it.id })
+    }
+
+    @Test
+    fun `unknown app filter matches blank, uid and unknown entries while keeping real app counts`() = runTest {
+        table.value = listOf(
+            DnsLogEntry(id = 1, domain = "a.com", isBlocked = false, appName = ""),
+            DnsLogEntry(id = 2, domain = "b.com", isBlocked = true, appName = "uid:10241"),
+            DnsLogEntry(id = 3, domain = "c.com", isBlocked = false, appName = "Unknown"),
+            DnsLogEntry(id = 4, domain = "d.com", isBlocked = false, appName = "Chrome", resolvedIp = "13.107.139.11")
+        )
+        keepHot(vm.logs, vm.uiState)
+
+        vm.setAppFilter(APP_FILTER_UNKNOWN)
+        assertEquals(listOf(1L, 2L, 3L), vm.logs.value.map { it.id })
+        // App query counts remain un-zeroed for Chrome even while filtering Unknown
+        assertEquals(1, vm.uiState.value.appQueryCounts["Chrome"])
+        assertEquals(3, vm.uiState.value.appQueryCounts[APP_FILTER_UNKNOWN])
+
+        // Extended search matches resolvedIp
+        vm.setAppFilter("")
+        vm.setSearchQuery("13.107.139")
+        assertEquals(listOf(4L), vm.logs.value.map { it.id })
+    }
+
+    @Test
+    fun `multi-select app filter matches union of selected apps`() = runTest {
+        table.value = listOf(
+            entry(1, "a.com", false, app = "Chrome"),
+            entry(2, "b.com", false, app = "Firefox"),
+            entry(3, "c.com", false, app = "Slack")
+        )
+        keepHot(vm.logs, vm.appFilters)
+
+        vm.toggleAppFilter("Chrome")
+        assertEquals(listOf(1L), vm.logs.value.map { it.id })
+
+        vm.toggleAppFilter("Slack")
+        assertEquals(setOf("Chrome", "Slack"), vm.appFilters.value)
+        assertEquals(listOf(1L, 3L), vm.logs.value.map { it.id })
+
+        vm.toggleAppFilter("chrome")
+        assertEquals(setOf("Slack"), vm.appFilters.value)
+        assertEquals(listOf(3L), vm.logs.value.map { it.id })
+    }
+
+    @Test
+    fun `bulk block skips raw IP and raw TCP entries`() = runTest {
+        table.value = listOf(
+            entry(1, "13.107.139.11", false),
+            entry(2, "TCP 1.1.1.1:443", false),
+            entry(3, "ads.example.com", false)
+        )
+        keepHot(vm.logs)
+        vm.selectAllVisible()
+        vm.settle { bulkBlockSelected() }
+        assertEquals(listOf("||ads.example.com^"), ruleDao.rules.value.map { it.rule })
+    }
+
+    @Test
+    fun `splitDomainForDisplay and extractFaviconRootDomain handle eTLD+1 and skip IPs or local hosts`() {
+        assertEquals("browser.events.data." to "msn.com", splitDomainForDisplay("browser.events.data.msn.com"))
+        assertEquals("mask-h2." to "icloud.com", splitDomainForDisplay("mask-h2.icloud.com"))
+        assertEquals("" to "msn.com", splitDomainForDisplay("msn.com"))
+        assertEquals("ads.news." to "zing.com.vn", splitDomainForDisplay("ads.news.zing.com.vn"))
+        assertEquals("" to "13.107.139.11", splitDomainForDisplay("13.107.139.11"))
+
+        assertEquals("msn.com", extractFaviconRootDomain("browser.events.data.msn.com"))
+        assertEquals("zing.com.vn", extractFaviconRootDomain("ads.news.zing.com.vn"))
+        assertEquals(null, extractFaviconRootDomain("13.107.139.11"))
+        assertEquals(null, extractFaviconRootDomain("printer.local"))
+        assertEquals(null, extractFaviconRootDomain("TCP 1.1.1.1:443"))
+    }
+
+    @Test
+    fun `query type filter toggles and filters matching entries`() = runTest {
+        table.value = listOf(
+            DnsLogEntry(id = 1, domain = "a.com", isBlocked = false, queryType = "A"),
+            DnsLogEntry(id = 2, domain = "b.com", isBlocked = true, queryType = "AAAA"),
+            DnsLogEntry(id = 3, domain = "c.com", isBlocked = false, queryType = "HTTPS")
+        )
+        keepHot(vm.logs, vm.queryTypeFilter)
+
+        vm.setQueryTypeFilter("AAAA")
+        assertEquals("AAAA", vm.queryTypeFilter.value)
+        assertEquals(listOf(2L), vm.logs.value.map { it.id })
+
+        // Tapping same query type again clears it
+        vm.setQueryTypeFilter("aaaa")
+        assertEquals("", vm.queryTypeFilter.value)
+        assertEquals(listOf(1L, 2L, 3L), vm.logs.value.map { it.id })
+    }
+
+    @Test
+    fun `filterByBlockSourceOnly switches to blocked and toggles back cleanly`() = runTest {
+        table.value = listOf(
+            entry(1, "fw.com", true, by = FilterListRepository.BLOCK_REASON_FIREWALL),
+            entry(2, "ad.com", true, by = "7"),
+            entry(3, "ok.com", false, by = "")
+        )
+        keepHot(vm.logs, vm.filterStatus, vm.selectedBlockSources)
+
+        vm.filterByBlockSourceOnly(BlockSource.FIREWALL)
+        assertEquals(LogFilterStatus.BLOCKED, vm.filterStatus.value)
+        assertEquals(setOf(BlockSource.FIREWALL), vm.selectedBlockSources.value)
+        assertEquals(listOf(1L), vm.logs.value.map { it.id })
+
+        // Calling again with same sole source restores all block sources
+        vm.filterByBlockSourceOnly(BlockSource.FIREWALL)
+        assertEquals(BlockSource.entries.toSet(), vm.selectedBlockSources.value)
+        assertEquals(listOf(1L, 2L), vm.logs.value.map { it.id })
+    }
+
+    @Test
+    fun `setGrouping updates grouping mode and resetAllFilters clears all filters`() = runTest {
+        vm.setGrouping(LogGrouping.BY_DOMAIN)
+        assertEquals(LogGrouping.BY_DOMAIN, vm.grouping.value)
+
+        vm.setAppFilter("Chrome")
+        vm.setQueryTypeFilter("HTTPS")
+        vm.setFilterStatus(LogFilterStatus.BLOCKED)
+        vm.setTimeRange(TimeRange.HOUR_1)
+        vm.setSearchQuery("ads")
+        vm.toggleBlockSource(BlockSource.FIREWALL)
+
+        vm.resetAllFilters()
+        assertEquals("", vm.appFilter.value)
+        assertEquals("", vm.queryTypeFilter.value)
+        assertEquals(LogFilterStatus.ALL, vm.filterStatus.value)
+        assertEquals(TimeRange.ALL, vm.timeRange.value)
+        assertEquals("", vm.searchQuery.value)
+        assertEquals(BlockSource.entries.toSet(), vm.selectedBlockSources.value)
     }
 }

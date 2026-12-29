@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -18,7 +19,13 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:name=".BlockAdsApplication"
@@ -34,12 +41,10 @@
 
         <activity
             android:name=".MainActivity"
+            android:enabled="true"
             android:exported="true"
+            android:launchMode="singleTask"
             android:theme="@style/Theme.Blockads">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="app.pwhs.blockads.ACTION_TOGGLE_SHORTCUT" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -48,10 +53,151 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
 
+            <!-- Quick import .conf / .txt config files via Open With (ACTION_VIEW) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-wireguard-profile" />
+                <data android:mimeType="text/x-config" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.conf" />
+                <data android:pathPattern=".*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\.txt" />
+                <data android:pathPattern=".*\\..*\\.txt" />
+                <data android:pathPattern=".*\\..*\\..*\\.txt" />
+            </intent-filter>
+
+            <!-- Quick import .conf / .txt files or shared config text via Share sheet (ACTION_SEND) -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-wireguard-profile" />
+                <data android:mimeType="text/x-config" />
+            </intent-filter>
+
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- Dynamic launcher app icon aliases -->
+        <activity-alias
+            android:name=".MainActivityDefault"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityCyclone"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_cyclone"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_cyclone"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityWind"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_wind"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_wind"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityVortexShield"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_vortex_shield"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_vortex_shield"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityGale"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_gale"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_gale"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityDiscreet"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_discreet"
+            android:label="@string/app_icon_discreet_launcher_label"
+            android:roundIcon="@mipmap/ic_launcher_discreet"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
 
         <activity
             android:name=".ui.browser.BrowserActivity"
@@ -87,6 +233,11 @@
             android:directBootAware="true"
             android:foregroundServiceType="specialUse" />
 
+        <service
+            android:name=".service.RootTproxyDnsService"
+            android:exported="false"
+            tools:ignore="Instantiatable" />
+
         <receiver
             android:name=".service.BootReceiver"
             android:exported="false"
@@ -101,7 +252,7 @@
         <service
             android:name=".service.AdBlockTileService"
             android:exported="true"
-            android:icon="@drawable/ic_launcher_foreground"
+            android:icon="@drawable/ic_notif_shield_active"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -125,6 +276,26 @@
             android:name=".widget.WidgetToggleReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".widget.BrowserWidgetProvider"
+            android:exported="false"
+            android:label="@string/widget_browser_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_browser_info" />
+        </receiver>
+
+        <receiver
+            android:name=".service.FirewallPromptReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".service.tailscale.TaildropCancelReceiver"
+            android:exported="false" />
+
         <!-- Tasker / Automation integration -->
         <receiver
             android:name=".receiver.TaskerReceiver"
@@ -132,6 +303,14 @@
             <intent-filter>
                 <action android:name="app.pwhs.blockads.TASKER_START" />
                 <action android:name="app.pwhs.blockads.TASKER_STOP" />
+                <action android:name="app.pwhs.blockads.TASKER_START_PROXY" />
+                <action android:name="app.pwhs.blockads.TASKER_STOP_PROXY" />
+                <action android:name="app.pwhs.blockads.TASKER_PROXY_START" />
+                <action android:name="app.pwhs.blockads.TASKER_PROXY_STOP" />
+                <action android:name="app.pwhs.blockads.TASKER_TOGGLE_PROXY" />
+                <action android:name="app.pwhs.blockads.START_PROXY" />
+                <action android:name="app.pwhs.blockads.STOP_PROXY" />
+                <action android:name="app.pwhs.blockads.TOGGLE_PROXY" />
             </intent-filter>
         </receiver>
 
@@ -163,6 +342,17 @@
         <meta-data
             android:name="io.sentry.auto-init"
             android:value="false" />
+
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
 
         <provider
             android:name="androidx.core.content.FileProvider"

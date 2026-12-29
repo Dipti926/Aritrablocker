@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="firewall_prompt_toggle_title">Hỏi khi ứng dụng kết nối</string>
+    <string name="firewall_prompt_toggle_desc">Hỏi trước khi cho phép truy cập mạng với ứng dụng chưa có quy tắc</string>
+    <string name="firewall_prompt_channel_name">Hỏi quyền tường lửa</string>
+    <string name="firewall_prompt_channel_desc">Hỏi xem ứng dụng có được phép truy cập mạng không</string>
+    <string name="firewall_prompt_notification_title">%1$s muốn truy cập mạng</string>
+    <string name="firewall_prompt_notification_text">%1$s đang bị chặn cho đến khi bạn quyết định</string>
+    <string name="firewall_prompt_action_allow">Cho phép</string>
+    <string name="firewall_prompt_action_block">Chặn</string>
+    <string name="firewall_prompt_dialog_title">%1$s muốn truy cập mạng</string>
+    <string name="firewall_prompt_dialog_multi_title">%1$d ứng dụng muốn truy cập mạng</string>
+    <string name="firewall_prompt_dialog_message">Truy cập mạng của ứng dụng này đang tạm dừng cho đến khi bạn chọn.</string>
+    <string name="firewall_prompt_dialog_pending">Còn %1$d ứng dụng đang chờ</string>
+    <string name="firewall_prompt_always_allow">Luôn cho phép</string>
+    <string name="firewall_prompt_allow_once">Chỉ lần này</string>
+    <string name="firewall_prompt_later">Để sau</string>
+    <string name="firewall_prompt_pending_banner">Có %1$d ứng dụng đang chờ cấp quyền</string>
+    <string name="firewall_prompt_reopen">Xem</string>
+    <string name="firewall_settings_title">Cài đặt tường lửa</string>
+    <string name="firewall_settings_section_general">Chung</string>
+    <string name="firewall_settings_section_behavior">Hành vi mặc định</string>
+    <string name="firewall_settings_enable_desc">Kiểm soát quyền truy cập internet của từng ứng dụng qua Wi-Fi và dữ liệu di động</string>
+    <string name="firewall_block_roaming">Chặn khi chuyển vùng</string>
+    <string name="firewall_network_roaming">Chuyển vùng</string>
+    <string name="firewall_block_lan">Chặn mạng cục bộ (LAN)</string>
+    <string name="firewall_network_lan">LAN</string>
+    <string name="firewall_schedule_preset_everyday">Mỗi ngày</string>
+    <string name="firewall_schedule_preset_weekdays">Ngày trong tuần</string>
+    <string name="firewall_schedule_preset_weekends">Cuối tuần</string>
+    <string name="firewall_config_tab_general">Chung</string>
+    <string name="firewall_block_new_apps_title">Mặc định chặn ứng dụng mới</string>
+    <string name="firewall_block_new_apps_desc">Tự động chặn quyền truy cập internet đối với các ứng dụng mới cài đặt</string>
+</resources>

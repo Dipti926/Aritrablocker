@@ -224,11 +224,21 @@ class AppNameResolver(private val context: Context) {
         return null
     }
 
+    private fun packagesForUid(uid: Int): Array<String>? {
+        val pm = context.packageManager
+        val direct = runCatching { pm.getPackagesForUid(uid) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        if (direct != null) return direct
+        if (uid >= 100_000) {
+            return runCatching { pm.getPackagesForUid(uid % 100_000) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
     internal fun getAppNameForUid(uid: Int): String {
         uidToAppNameCache[uid]?.let { return it }
 
         val pm = context.packageManager
-        val packages = pm.getPackagesForUid(uid)
+        val packages = packagesForUid(uid)
         if (packages.isNullOrEmpty()) {
             // System UIDs
             val name = when {
@@ -244,7 +254,7 @@ class AppNameResolver(private val context: Context) {
         // Use the first package's app label
         val appName = try {
             val appInfo = pm.getApplicationInfo(packages[0], 0)
-            pm.getApplicationLabel(appInfo).toString()
+            appInfo.safeLabel(pm)
         } catch (e: PackageManager.NameNotFoundException) {
             Timber.e("Package not found for UID $uid: ${e.message}")
             packages[0]
@@ -260,8 +270,7 @@ class AppNameResolver(private val context: Context) {
     internal fun getPackageNameForUid(uid: Int): String {
         uidToPackageNameCache[uid]?.let { return it }
 
-        val pm = context.packageManager
-        val packages = pm.getPackagesForUid(uid)
+        val packages = packagesForUid(uid)
         if (packages.isNullOrEmpty()) return ""
 
         val packageName = packages[0]

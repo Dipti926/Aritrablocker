@@ -35,6 +35,7 @@ class VpnTunnelBuilderTest {
     private var wgJson: String? = null
     private var excludeLan = false
     private var allowAppBypass = false
+    private var tailscaleEnabled = false
     private val prefs: AppPreferences = mockk {
         coEvery { getRoutingModeSnapshot() } answers { this@VpnTunnelBuilderTest.routingMode }
         coEvery { getWgConfigJsonSnapshot() } answers { wgJson }
@@ -43,6 +44,9 @@ class VpnTunnelBuilderTest {
         every { excludeLan } answers { flowOf(this@VpnTunnelBuilderTest.excludeLan) }
         every { allowAppBypass } answers { flowOf(this@VpnTunnelBuilderTest.allowAppBypass) }
         every { preferredIPType } returns flowOf(AppPreferences.PREFERRED_IP_AUTO)
+        every { tailscale } returns mockk {
+            coEvery { isEnabledSnapshot() } answers { this@VpnTunnelBuilderTest.tailscaleEnabled }
+        }
     }
     private val service: VpnService = mockk(relaxed = true) {
         every { packageName } returns "app.pwhs.blockads"
@@ -96,7 +100,8 @@ class VpnTunnelBuilderTest {
     @After
     fun tearDown() = unmockkAll()
 
-    private fun establish(vararg whitelist: String) = VpnTunnelBuilder(service, prefs).establish(whitelist.toSet())
+    private fun establish(vararg whitelist: String, hasIpv6: Boolean = true) =
+        VpnTunnelBuilder(service, prefs, hasIpv6Provider = { hasIpv6 }).establish(whitelist.toSet())
 
     @Test
     fun `revoked permission is reported before building anything`() {
@@ -112,8 +117,39 @@ class VpnTunnelBuilderTest {
         assertEquals(listOf("BlockAds"), sessions)
         assertEquals(1350, mtu)
         assertTrue(routes.containsAll(listOf("0.0.0.0/0", "::/0", "100.64.100.1/32", "fd00::1/128")))
-        assertEquals(listOf("com.bank"), disallowed)
+        assertEquals(listOf("com.bank", "app.pwhs.blockads"), disallowed)
         assertEquals(false, bypass)
+    }
+
+    @Test
+    fun `direct mode omits IPv6 routes and address when physical network has no IPv6`() {
+        val result = establish("com.bank", hasIpv6 = false) as TunnelResult.Success
+        assertEquals("", result.resolvedWgConfigJson)
+        assertTrue(routes.contains("0.0.0.0/0"))
+        assertTrue("::/0" !in routes)
+        assertTrue("fd00::1/128" !in routes)
+        assertTrue("fd00::2/128" !in addresses)
+        assertTrue("100.64.100.2/32" in addresses)
+    }
+
+    @Test
+    fun `direct mode omits IPv6 when preferredIPType is IPv4 even if physical network has IPv6`() {
+        every { prefs.preferredIPType } returns flowOf(AppPreferences.PREFERRED_IP_IPV4)
+        val result = establish("com.bank", hasIpv6 = true) as TunnelResult.Success
+        assertEquals("", result.resolvedWgConfigJson)
+        assertTrue(routes.contains("0.0.0.0/0"))
+        assertTrue("::/0" !in routes)
+        assertTrue("fd00::1/128" !in routes)
+        assertTrue("fd00::2/128" !in addresses)
+    }
+
+    @Test
+    fun `direct mode forces IPv6 when preferredIPType is IPv6 even if physical network has no IPv6`() {
+        every { prefs.preferredIPType } returns flowOf(AppPreferences.PREFERRED_IP_IPV6)
+        val result = establish("com.bank", hasIpv6 = false) as TunnelResult.Success
+        assertEquals("", result.resolvedWgConfigJson)
+        assertTrue("::/0" in routes)
+        assertTrue("fd00::2/128" in addresses)
     }
 
     @Test
@@ -122,6 +158,14 @@ class VpnTunnelBuilderTest {
         establish()
         assertTrue("0.0.0.0/0" !in routes)
         assertTrue(routes.size > 10)
+    }
+
+    @Test
+    fun `excludeLan keeps full 0_0_0_0 route when Tailscale is enabled so subnet routers work`() {
+        excludeLan = true
+        tailscaleEnabled = true
+        establish()
+        assertTrue("0.0.0.0/0" in routes)
     }
 
     @Test
@@ -154,7 +198,56 @@ class VpnTunnelBuilderTest {
         wgJson = wgConfig.toJson()
         excludeLan = true
         establish()
-        assertEquals(6, routes.count { it.startsWith("-") })
+        // 4 routes: 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fe80::/10.
+        // 10.0.0.0/8 is kept tunneled because wg interface has 10.8.0.2; fc00::/7 is kept for fd00::1 synthetic DNS.
+        assertTrue("0.0.0.0/0" in routes)
+        assertEquals(4, routes.count { it.startsWith("-") })
+    }
+
+    @Test
+    fun `wireguard mode omits IPv6 addresses and fd00 DNS when preferredIPType is IPv4`() {
+        routingMode = AppPreferences.ROUTING_MODE_WIREGUARD
+        wgJson = wgConfig.toJson()
+        every { prefs.preferredIPType } returns flowOf(AppPreferences.PREFERRED_IP_IPV4)
+        establish()
+
+        assertTrue("10.8.0.2/24" in addresses)
+        assertTrue("100.64.100.2/32" in addresses)
+        assertTrue("fd00:8::2/128" !in addresses)
+        assertTrue("fd00::2/128" !in addresses)
+        assertTrue("fd00::1/128" !in routes)
+        assertTrue("::/0" in routes)
+    }
+
+    @Test
+    fun `wireguard IPv4-only config omits fd00 IPv6 DNS even in auto preferredIPType`() {
+        routingMode = AppPreferences.ROUTING_MODE_WIREGUARD
+        val v4Only = wgConfig.copy(interfaceConfig = wgConfig.interfaceConfig.copy(address = listOf("10.8.0.2/24")))
+        wgJson = v4Only.toJson()
+        establish()
+
+        assertTrue("10.8.0.2/24" in addresses)
+        assertTrue("fd00::2/128" !in addresses)
+        assertTrue("fd00::1/128" !in routes)
+        assertTrue("::/0" in routes)
+    }
+
+    @Test
+    fun `wireguard endpoint formatting wraps IPv6 addresses in brackets`() {
+        val builder = VpnTunnelBuilder(service, prefs) { true }
+        val v6Addr = java.net.InetAddress.getByName("2001:db8::1")
+        val v4Addr = java.net.InetAddress.getByName("203.0.113.5")
+        assertEquals("[2001:db8:0:0:0:0:0:1]:51820", builder.formatEndpoint(v6Addr, "51820"))
+        assertEquals("203.0.113.5:51820", builder.formatEndpoint(v4Addr, "51820"))
+
+        io.mockk.mockkObject(app.pwhs.blockads.utils.DnsResolverUtils)
+        coEvery { app.pwhs.blockads.utils.DnsResolverUtils.resolveHost("vpn.example.com") } returns "2001:db8::1"
+        val resolved = kotlinx.coroutines.runBlocking {
+            wgConfig.copy(
+                peers = listOf(WireGuardPeer(publicKey = "p", endpoint = "vpn.example.com:51820", allowedIPs = listOf("0.0.0.0/0")))
+            ).resolveEndpoints()
+        }
+        assertEquals("[2001:db8::1]:51820", resolved.peers.single().endpoint)
     }
 
     @Test

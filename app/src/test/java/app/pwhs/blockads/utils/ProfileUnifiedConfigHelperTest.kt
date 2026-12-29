@@ -39,6 +39,12 @@ class ProfileUnifiedConfigHelperTest {
                 scheduleStartMinute = 0,
                 scheduleEndHour = 6,
                 scheduleEndMinute = 30,
+                scheduleDays = FirewallRule.DAY_MONDAY or FirewallRule.DAY_FRIDAY,
+                scheduleDayOverrides = FirewallScheduleTimes.setForDay(
+                    "",
+                    java.util.Calendar.MONDAY,
+                    ScheduleTimeRange(7, 30, 11, 0)
+                ),
                 isEnabled = true
             )
         )
@@ -84,7 +90,7 @@ class ProfileUnifiedConfigHelperTest {
         assertTrue(conf.contains("org.mozilla.firefox"))
 
         assertTrue(conf.contains("[firewall]"))
-        assertTrue(conf.contains("com.facebook.katana, block_wifi=true, block_mobile=false, schedule=23:00-06:30, enabled=true"))
+        assertTrue(conf.contains("com.facebook.katana, block_wifi=true, block_mobile=false, schedule=23:00-06:30, schedule_days=17, schedule_times=0=07:30-11:00, enabled=true"))
 
         // Test parsers
         val general = ProfileUnifiedConfigHelper.parseGeneralSettings(conf)
@@ -108,7 +114,34 @@ class ProfileUnifiedConfigHelperTest {
         assertEquals(0, fwRule.scheduleStartMinute)
         assertEquals(6, fwRule.scheduleEndHour)
         assertEquals(30, fwRule.scheduleEndMinute)
+        assertEquals(FirewallRule.DAY_MONDAY or FirewallRule.DAY_FRIDAY, fwRule.scheduleDays)
+        assertEquals(
+            ScheduleTimeRange(7, 30, 11, 0),
+            FirewallScheduleTimes.getForDay(fwRule, java.util.Calendar.MONDAY)
+        )
         assertTrue(fwRule.isEnabled)
+        assertFalse(fwRule.blockRoaming)
+
+        val roamingConf = ProfileUnifiedConfigHelper.generateFullProfile(
+            selectedDnsProviderId = "cloudflare",
+            firewallRules = listOf(
+                FirewallRule(
+                    packageName = "com.roam.app",
+                    blockWifi = false,
+                    blockMobileData = false,
+                    blockRoaming = true,
+                    blockLan = true,
+                    isEnabled = true
+                )
+            )
+        )
+        assertTrue(roamingConf.contains("block_roaming=true"))
+        assertTrue(roamingConf.contains("block_lan=true"))
+        val parsedRoam = ProfileUnifiedConfigHelper.parseFirewallRules(roamingConf).single()
+        assertFalse(parsedRoam.blockWifi)
+        assertFalse(parsedRoam.blockMobileData)
+        assertTrue(parsedRoam.blockRoaming)
+        assertTrue(parsedRoam.blockLan)
     }
 
     @Test
@@ -143,5 +176,59 @@ class ProfileUnifiedConfigHelperTest {
         assertFalse(jsonStr.contains("\"whitelistedApps\""))
         assertFalse(jsonStr.contains("\"firewallRules\""))
         assertFalse(jsonStr.contains("\"customRules\""))
+    }
+
+    @Test
+    fun testFindMatchingFilterDeduplicatesBuiltInByUrlOriginalUrlAndName() {
+        val builtIn = FilterList(
+            id = 10,
+            name = "AdGuard Base Filter",
+            url = "https://filter.pwhs.app/adguard_base.zip?v=1795",
+            originalUrl = "https://filters.adtidy.org/extension/ublock/filters/2.txt",
+            isBuiltIn = true
+        )
+        val builtInWithoutOriginal = builtIn.copy(originalUrl = "")
+        val staleDuplicate = FilterList(
+            id = 99,
+            name = "AdGuard_Base_Filter",
+            url = "https://filters.adtidy.org/extension/ublock/filters/2.txt",
+            isBuiltIn = false
+        )
+
+        assertEquals(
+            builtIn,
+            ProfileUnifiedConfigHelper.findMatchingFilter(
+                listOf(builtIn),
+                targetUrl = "https://filters.adtidy.org/extension/ublock/filters/2.txt",
+                targetName = "AdGuard_Base_Filter"
+            )
+        )
+
+        assertEquals(
+            builtIn,
+            ProfileUnifiedConfigHelper.findMatchingFilter(
+                listOf(builtIn),
+                targetUrl = "https://filter.pwhs.app/adguard_base.zip?v=9999",
+                targetName = "AdGuard Base Filter"
+            )
+        )
+
+        assertEquals(
+            builtInWithoutOriginal,
+            ProfileUnifiedConfigHelper.findMatchingFilter(
+                listOf(builtInWithoutOriginal),
+                targetUrl = "https://filters.adtidy.org/extension/ublock/filters/2.txt",
+                targetName = "AdGuard_Base_Filter"
+            )
+        )
+
+        assertEquals(
+            builtIn,
+            ProfileUnifiedConfigHelper.findMatchingFilter(
+                listOf(staleDuplicate, builtIn),
+                targetUrl = "https://filters.adtidy.org/extension/ublock/filters/2.txt",
+                targetName = "AdGuard_Base_Filter"
+            )
+        )
     }
 }

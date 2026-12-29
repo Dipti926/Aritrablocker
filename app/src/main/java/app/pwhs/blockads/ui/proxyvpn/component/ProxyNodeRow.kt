@@ -1,5 +1,7 @@
 package app.pwhs.blockads.ui.proxyvpn.component
 
+import app.pwhs.blockads.ui.component.CountryFlag
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -52,26 +54,26 @@ import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.ProxyProfile
 import app.pwhs.blockads.data.geoip.GeoIpLookup
 import app.pwhs.blockads.utils.NodePingResult
+import android.content.ClipData
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalClipboard
 import app.pwhs.blockads.utils.WireGuardGeoIpHelper
 
 @Composable
 fun ProxyNodeRow(
     profile: ProxyProfile,
     isActive: Boolean,
-    pingResult: NodePingResult? = null,
     onPing: () -> Unit,
     onClick: () -> Unit,
     onEdit: (ProxyProfile) -> Unit,
     onRename: (ProxyProfile) -> Unit,
     onDelete: (ProxyProfile) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pingResult: NodePingResult? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
 
     var countryCode by remember(profile.server, profile.tag) {
         mutableStateOf(WireGuardGeoIpHelper.getCountryCodeFast(profile.server, profile.tag))
@@ -231,7 +233,9 @@ fun ProxyNodeRow(
                         },
                         onClick = {
                             menuExpanded = false
-                            clipboardManager.setText(AnnotatedString(profile.toShareLink()))
+                            clipboard.nativeClipboard.setPrimaryClip(
+                                ClipData.newPlainText("proxy_link", profile.toShareLink())
+                            )
                         }
                     )
                     DropdownMenuItem(
@@ -259,78 +263,3 @@ fun ProxyNodeRow(
     }
 }
 
-@Composable
-private fun NodeLatencyBadge(
-    result: NodePingResult?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        when (result) {
-            null -> Unit
-            is NodePingResult.Testing -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(10.dp),
-                        strokeWidth = 1.5.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "…",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            is NodePingResult.Success -> {
-                val color = when {
-                    result.latencyMs < 150 -> Color(0xFF2E7D32)
-                    result.latencyMs < 350 -> Color(0xFFE65100)
-                    else -> MaterialTheme.colorScheme.error
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                    )
-                    Text(
-                        text = stringResource(R.string.proxy_ping_ms, result.latencyMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = color
-                    )
-                }
-            }
-            is NodePingResult.Timeout -> {
-                Text(
-                    text = stringResource(R.string.proxy_ping_timeout),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-            is NodePingResult.Error -> {
-                Text(
-                    text = stringResource(R.string.proxy_ping_error),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-    }
-}

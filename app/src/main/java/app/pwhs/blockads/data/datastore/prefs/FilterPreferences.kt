@@ -1,12 +1,14 @@
 package app.pwhs.blockads.data.datastore.prefs
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 class FilterPreferences(private val dataStore: DataStore<Preferences>) {
@@ -23,9 +25,17 @@ class FilterPreferences(private val dataStore: DataStore<Preferences>) {
         val KEY_STARRED_FILTER_URLS = stringSetPreferencesKey("starred_filter_urls")
         val KEY_GEOIP_CUSTOM_URL = stringPreferencesKey("geoip_custom_url")
         val KEY_GEOIP_AUTO_UPDATE = booleanPreferencesKey("geoip_auto_update")
+        val KEY_FILTER_BUILD_MODE = stringPreferencesKey("filter_build_mode")
+        val KEY_CUSTOM_FILTER_TAGS = stringSetPreferencesKey("custom_filter_tags")
+        val KEY_STORE_USE_DEFAULT_FILTERS = booleanPreferencesKey("store_use_default_filters")
+
+        val DEFAULT_CUSTOM_TAGS = emptySet<String>()
 
         const val DEFAULT_FILTER_URL =
             "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+
+        const val BUILD_MODE_ONLINE = "online"
+        const val BUILD_MODE_LOCAL = "local"
 
         const val UPDATE_FREQUENCY_6H = "6h"
         const val UPDATE_FREQUENCY_12H = "12h"
@@ -40,6 +50,23 @@ class FilterPreferences(private val dataStore: DataStore<Preferences>) {
         const val PROTECTION_BASIC = "BASIC"
         const val PROTECTION_STANDARD = "STANDARD"
         const val PROTECTION_STRICT = "STRICT"
+
+        fun reset(prefs: MutablePreferences) {
+            prefs.remove(KEY_FILTER_URL)
+            prefs.remove(KEY_AUTO_UPDATE_ENABLED)
+            prefs.remove(KEY_AUTO_UPDATE_FREQUENCY)
+            prefs.remove(KEY_AUTO_UPDATE_WIFI_ONLY)
+            prefs.remove(KEY_AUTO_UPDATE_NOTIFICATION)
+            prefs.remove(KEY_PROTECTION_LEVEL)
+            prefs.remove(KEY_SAFE_SEARCH_ENABLED)
+            prefs.remove(KEY_YOUTUBE_RESTRICTED_MODE)
+            prefs.remove(KEY_STARRED_FILTER_URLS)
+            prefs.remove(KEY_GEOIP_CUSTOM_URL)
+            prefs.remove(KEY_GEOIP_AUTO_UPDATE)
+            prefs.remove(KEY_FILTER_BUILD_MODE)
+            prefs.remove(KEY_CUSTOM_FILTER_TAGS)
+            prefs.remove(KEY_STORE_USE_DEFAULT_FILTERS)
+        }
     }
 
     val filterUrl: Flow<String> = dataStore.data.map { prefs ->
@@ -73,6 +100,19 @@ class FilterPreferences(private val dataStore: DataStore<Preferences>) {
     val youtubeRestrictedMode: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_YOUTUBE_RESTRICTED_MODE] ?: false
     }
+
+    val filterBuildMode: Flow<String> = dataStore.data.map { prefs ->
+        prefs[KEY_FILTER_BUILD_MODE] ?: BUILD_MODE_ONLINE
+    }
+
+    suspend fun setFilterBuildMode(mode: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_FILTER_BUILD_MODE] = mode
+        }
+    }
+
+    suspend fun getFilterBuildModeSnapshot(): String =
+        dataStore.data.map { it[KEY_FILTER_BUILD_MODE] ?: BUILD_MODE_ONLINE }.first()
 
     suspend fun setFilterUrl(url: String) {
         dataStore.edit { prefs ->
@@ -155,5 +195,45 @@ class FilterPreferences(private val dataStore: DataStore<Preferences>) {
                 current + url
             }
         }
+    }
+
+    val customFilterTags: Flow<Set<String>> = dataStore.data.map { prefs ->
+        prefs[KEY_CUSTOM_FILTER_TAGS] ?: DEFAULT_CUSTOM_TAGS
+    }
+
+    val storeUseDefaultFilters: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_STORE_USE_DEFAULT_FILTERS] ?: false
+    }
+
+    suspend fun setStoreUseDefaultFilters(enabled: Boolean) {
+        dataStore.edit { it[KEY_STORE_USE_DEFAULT_FILTERS] = enabled }
+    }
+
+    suspend fun addCustomFilterTag(tag: String) {
+        val trimmed = tag.trim()
+        if (trimmed.isBlank()) return
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_CUSTOM_FILTER_TAGS] ?: DEFAULT_CUSTOM_TAGS
+            prefs[KEY_CUSTOM_FILTER_TAGS] = current + trimmed
+        }
+    }
+
+    suspend fun removeCustomFilterTag(tag: String) {
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_CUSTOM_FILTER_TAGS] ?: DEFAULT_CUSTOM_TAGS
+            prefs[KEY_CUSTOM_FILTER_TAGS] = current - tag
+        }
+    }
+
+    suspend fun setStarredFilterUrls(urls: Set<String>) {
+        dataStore.edit { prefs -> prefs[KEY_STARRED_FILTER_URLS] = urls }
+    }
+
+    suspend fun setCustomFilterTags(tags: Set<String>) {
+        dataStore.edit { prefs -> prefs[KEY_CUSTOM_FILTER_TAGS] = tags }
+    }
+
+    suspend fun reset() {
+        dataStore.edit { reset(it) }
     }
 }

@@ -5,9 +5,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -15,21 +18,28 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -37,12 +47,23 @@ import androidx.compose.ui.unit.dp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.ProxyProtocol
 
+val ProxyFieldShape = RoundedCornerShape(12.dp)
+
+@Composable
+fun proxyFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = MaterialTheme.colorScheme.surface,
+    unfocusedContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+    focusedBorderColor = MaterialTheme.colorScheme.primary
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CredentialsCard(
     state: ProxyEditUiState,
     onIntent: (ProxyEditIntent) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onReadClipboard: () -> String = { "" },
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -82,14 +103,28 @@ fun CredentialsCard(
                         value = state.uuid,
                         error = state.errors[ProxyEditViewModel.KEY_UUID],
                         onValueChange = { onIntent(ProxyEditIntent.SetUuid(it)) },
-                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) }
+                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) },
+                        onReadClipboard = onReadClipboard
                     )
-                    DropdownField(
-                        label = stringResource(R.string.proxy_field_security),
-                        options = listOf("reality", "tls", "none"),
-                        selected = state.security,
-                        onSelected = { onIntent(ProxyEditIntent.SetSecurity(it)) }
+                    Text(
+                        text = stringResource(R.string.proxy_field_security),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "reality" to "Reality",
+                            "tls" to "TLS",
+                            "none" to stringResource(R.string.proxy_option_none)
+                        ).forEach { (value, label) ->
+                            FilterChip(
+                                selected = state.security.equals(value, ignoreCase = true),
+                                onClick = { onIntent(ProxyEditIntent.SetSecurity(value)) },
+                                label = { Text(label) },
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        }
+                    }
                     DropdownField(
                         label = stringResource(R.string.proxy_field_flow),
                         options = listOf("", "xtls-rprx-vision"),
@@ -103,7 +138,8 @@ fun CredentialsCard(
                         value = state.uuid,
                         error = state.errors[ProxyEditViewModel.KEY_UUID],
                         onValueChange = { onIntent(ProxyEditIntent.SetUuid(it)) },
-                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) }
+                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) },
+                        onReadClipboard = onReadClipboard
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -113,6 +149,8 @@ fun CredentialsCard(
                             value = state.alterId,
                             onValueChange = { onIntent(ProxyEditIntent.SetAlterId(it)) },
                             label = { Text(stringResource(R.string.proxy_field_alter_id)) },
+                            shape = ProxyFieldShape,
+                            colors = proxyFieldColors(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             modifier = Modifier.weight(0.4f)
@@ -152,6 +190,8 @@ fun CredentialsCard(
                             value = state.obfsPassword,
                             onValueChange = { onIntent(ProxyEditIntent.SetObfsPassword(it)) },
                             label = { Text(stringResource(R.string.proxy_field_obfs_password)) },
+                            shape = ProxyFieldShape,
+                            colors = proxyFieldColors(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -163,7 +203,8 @@ fun CredentialsCard(
                         value = state.uuid,
                         error = state.errors[ProxyEditViewModel.KEY_UUID],
                         onValueChange = { onIntent(ProxyEditIntent.SetUuid(it)) },
-                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) }
+                        onGenerate = { onIntent(ProxyEditIntent.GenerateUuid) },
+                        onReadClipboard = onReadClipboard
                     )
                     PasswordField(
                         value = state.password,
@@ -195,7 +236,9 @@ fun CredentialsCard(
                     OutlinedTextField(
                         value = state.masqueUser,
                         onValueChange = { onIntent(ProxyEditIntent.SetMasqueUser(it)) },
-                        label = { Text("Username") },
+                        label = { Text(stringResource(R.string.proxy_field_username)) },
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -207,10 +250,95 @@ fun CredentialsCard(
                     OutlinedTextField(
                         value = state.masquePath,
                         onValueChange = { onIntent(ProxyEditIntent.SetMasquePath(it)) },
-                        label = { Text("Path") },
+                        label = { Text(stringResource(R.string.proxy_field_path)) },
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                ProxyProtocol.SOCKS5, ProxyProtocol.HTTP, ProxyProtocol.HTTPS -> {
+                    OutlinedTextField(
+                        value = state.username,
+                        onValueChange = { onIntent(ProxyEditIntent.SetUsername(it)) },
+                        label = { Text(stringResource(R.string.proxy_field_username_optional)) },
+                        singleLine = true,
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    PasswordField(
+                        value = state.password,
+                        error = state.errors[ProxyEditViewModel.KEY_PASSWORD],
+                        onValueChange = { onIntent(ProxyEditIntent.SetPassword(it)) }
+                    )
+                }
+
+                ProxyProtocol.SOCKS4 -> {
+                    OutlinedTextField(
+                        value = state.username,
+                        onValueChange = { onIntent(ProxyEditIntent.SetUsername(it)) },
+                        label = { Text(stringResource(R.string.proxy_field_user_id_optional)) },
+                        singleLine = true,
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                ProxyProtocol.SSH -> {
+                    val usernameError = state.errors[ProxyEditViewModel.KEY_USERNAME]
+                    OutlinedTextField(
+                        value = state.username,
+                        onValueChange = { onIntent(ProxyEditIntent.SetUsername(it)) },
+                        label = { Text(stringResource(R.string.proxy_field_username)) },
+                        isError = usernameError != null,
+                        supportingText = usernameError?.let { msg -> { Text(msg) } },
+                        singleLine = true,
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    PasswordField(
+                        value = state.password,
+                        error = state.errors[ProxyEditViewModel.KEY_PASSWORD],
+                        onValueChange = { onIntent(ProxyEditIntent.SetPassword(it)) }
+                    )
+                    OutlinedTextField(
+                        value = state.privateKey,
+                        onValueChange = { onIntent(ProxyEditIntent.SetPrivateKey(it)) },
+                        label = { Text(stringResource(R.string.proxy_field_ssh_private_key)) },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        trailingIcon = {
+                            IconButton(onClick = {
+                                val clip = onReadClipboard().trim()
+                                if (clip.isNotEmpty()) onIntent(ProxyEditIntent.SetPrivateKey(clip))
+                            }) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = stringResource(R.string.wireguard_action_paste),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        minLines = 3,
+                        maxLines = 5,
+                        shape = ProxyFieldShape,
+                        colors = proxyFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (state.privateKey.isNotBlank()) {
+                        OutlinedTextField(
+                            value = state.passphrase,
+                            onValueChange = { onIntent(ProxyEditIntent.SetPassphrase(it)) },
+                            label = { Text(stringResource(R.string.proxy_field_ssh_passphrase)) },
+                            singleLine = true,
+                            shape = ProxyFieldShape,
+                            colors = proxyFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         }
@@ -227,6 +355,7 @@ fun DropdownField(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val noneLabel = stringResource(R.string.proxy_option_none)
 
     ExposedDropdownMenuBox(
         expanded = expanded,
@@ -234,22 +363,43 @@ fun DropdownField(
         modifier = modifier
     ) {
         OutlinedTextField(
-            value = selected.ifEmpty { "(none)" },
+            value = selected.ifEmpty { noneLabel },
             onValueChange = {},
             readOnly = true,
             label = { Text(label) },
+            shape = ProxyFieldShape,
+            colors = proxyFieldColors(),
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth()
         )
         ExposedDropdownMenu(
             expanded = expanded,
-            onDismissRequest = { expanded = false }
+            onDismissRequest = { expanded = false },
+            shape = RoundedCornerShape(14.dp),
+            containerColor = MaterialTheme.colorScheme.surface
         ) {
             options.forEach { option ->
+                val isSelected = selected == option
                 DropdownMenuItem(
-                    text = { Text(option.ifEmpty { "(none)" }) },
+                    text = {
+                        Text(
+                            text = option.ifEmpty { noneLabel },
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else null,
                     onClick = {
                         onSelected(option)
                         expanded = false
@@ -273,6 +423,8 @@ fun PasswordField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(stringResource(R.string.proxy_field_password)) },
+        shape = ProxyFieldShape,
+        colors = proxyFieldColors(),
         isError = error != null,
         supportingText = error?.let { { Text(it) } },
         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -295,20 +447,36 @@ fun UuidField(
     error: String?,
     onValueChange: (String) -> Unit,
     onGenerate: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onReadClipboard: () -> String = { "" },
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(stringResource(R.string.proxy_field_uuid)) },
+        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        shape = ProxyFieldShape,
+        colors = proxyFieldColors(),
         isError = error != null,
         supportingText = error?.let { { Text(it) } },
         trailingIcon = {
-            IconButton(onClick = onGenerate) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = stringResource(R.string.proxy_field_generate_uuid)
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = {
+                    val clip = onReadClipboard().trim()
+                    if (clip.isNotEmpty()) onValueChange(clip)
+                }) {
+                    Icon(
+                        imageVector = Icons.Default.ContentPaste,
+                        contentDescription = stringResource(R.string.wireguard_action_paste),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onGenerate) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = stringResource(R.string.proxy_field_generate_uuid)
+                    )
+                }
             }
         },
         singleLine = true,

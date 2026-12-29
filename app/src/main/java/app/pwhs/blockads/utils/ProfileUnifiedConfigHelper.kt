@@ -140,10 +140,19 @@ object ProfileUnifiedConfigHelper {
             for (fw in firewallRules) {
                 val prefix = if (!fw.isEnabled) "# " else ""
                 val sbRule = StringBuilder("${prefix}${fw.packageName}, block_wifi=${fw.blockWifi}, block_mobile=${fw.blockMobileData}")
+                if (fw.blockRoaming) {
+                    sbRule.append(", block_roaming=true")
+                }
+                if (fw.blockLan) {
+                    sbRule.append(", block_lan=true")
+                }
                 if (fw.scheduleEnabled) {
                     val startStr = "%02d:%02d".format(fw.scheduleStartHour, fw.scheduleStartMinute)
                     val endStr = "%02d:%02d".format(fw.scheduleEndHour, fw.scheduleEndMinute)
-                    sbRule.append(", schedule=$startStr-$endStr")
+                    sbRule.append(", schedule=$startStr-$endStr, schedule_days=${fw.scheduleDays}")
+                    if (fw.scheduleDayOverrides.isNotBlank()) {
+                        sbRule.append(", schedule_times=${FirewallScheduleTimes.normalize(fw.scheduleDayOverrides)}")
+                    }
                 }
                 sbRule.append(", enabled=${fw.isEnabled}")
                 sb.appendLine(sbRule.toString())
@@ -214,11 +223,15 @@ object ProfileUnifiedConfigHelper {
             val pkg = tokens[0]
             var blockWifi = true
             var blockMobile = true
+            var blockRoaming = false
+            var blockLan = false
             var scheduleEnabled = false
             var startH = 22
             var startM = 0
             var endH = 6
             var endM = 0
+            var scheduleDays = FirewallRule.ALL_DAYS
+            var scheduleDayOverrides = ""
             var enabled = !isCommented
 
             for (i in 1 until tokens.size) {
@@ -229,6 +242,8 @@ object ProfileUnifiedConfigHelper {
                     when (key) {
                         "block_wifi", "block-wifi" -> blockWifi = value.toBoolean()
                         "block_mobile", "block-mobile" -> blockMobile = value.toBoolean()
+                        "block_roaming", "block-roaming" -> blockRoaming = value.toBoolean()
+                        "block_lan", "block-lan" -> blockLan = value.toBoolean()
                         "enabled" -> enabled = value.toBoolean() && !isCommented
                         "schedule" -> {
                             val times = value.split("-")
@@ -244,6 +259,12 @@ object ProfileUnifiedConfigHelper {
                                 }
                             }
                         }
+                        "schedule_days", "schedule-days" -> {
+                            scheduleDays = (value.toIntOrNull() ?: FirewallRule.ALL_DAYS) and FirewallRule.ALL_DAYS
+                        }
+                        "schedule_times", "schedule-times" -> {
+                            scheduleDayOverrides = FirewallScheduleTimes.normalize(value)
+                        }
                     }
                 }
             }
@@ -253,11 +274,15 @@ object ProfileUnifiedConfigHelper {
                     packageName = pkg,
                     blockWifi = blockWifi,
                     blockMobileData = blockMobile,
+                    blockRoaming = blockRoaming,
+                    blockLan = blockLan,
                     scheduleEnabled = scheduleEnabled,
                     scheduleStartHour = startH,
                     scheduleStartMinute = startM,
                     scheduleEndHour = endH,
                     scheduleEndMinute = endM,
+                    scheduleDays = scheduleDays,
+                    scheduleDayOverrides = scheduleDayOverrides,
                     isEnabled = enabled
                 )
             )
@@ -366,19 +391,67 @@ object ProfileUnifiedConfigHelper {
             }
         }
 
-        // 6. Remote filters
+        // 6. Remote filters — match existing built-in/custom filters by url or originalUrl and replace enabled state
         val remoteFilters = ConfigRuleHelper.parseRemoteFilters(content)
         if (filterListDao != null && remoteFilters.isNotEmpty()) {
+            val allExisting = filterListDao.getAllSync()
+            val enabledIds = mutableSetOf<Long>()
+
             for (rf in remoteFilters) {
-                val existing = filterListDao.getByUrl(rf.url)
+                val existing = findMatchingFilter(allExisting, rf.url, rf.tag)
+                    ?: filterListDao.getByUrl(rf.url)
+                    ?: filterListDao.getByOriginalUrl(rf.url)
                 if (existing != null) {
-                    filterListDao.setEnabled(existing.id, true)
+                    enabledIds.add(existing.id)
+                    if (!existing.isEnabled) {
+                        filterListDao.setEnabled(existing.id, true)
+                    }
                 } else {
-                    filterListDao.insert(FilterList(name = rf.tag, url = rf.url, isEnabled = true))
+                    val insertedId = filterListDao.insert(FilterList(name = rf.tag, url = rf.url, isEnabled = true))
+                    enabledIds.add(insertedId)
+                }
+            }
+
+            for (existing in allExisting) {
+                if (existing.isEnabled && existing.id !in enabledIds) {
+                    filterListDao.setEnabled(existing.id, false)
                 }
             }
         }
     }
+
+    internal fun findMatchingFilter(
+        existing: List<FilterList>,
+        targetUrl: String,
+        targetName: String = ""
+    ): FilterList? {
+        val ordered = existing.sortedByDescending { it.isBuiltIn }
+        val trimmed = targetUrl.trim()
+        if (trimmed.isNotEmpty()) {
+            ordered.firstOrNull {
+                it.url.equals(trimmed, ignoreCase = true) ||
+                    it.originalUrl.equals(trimmed, ignoreCase = true)
+            }?.let { return it }
+
+            val normalized = normalizeFilterUrl(trimmed)
+            ordered.firstOrNull {
+                normalizeFilterUrl(it.url) == normalized ||
+                    (it.originalUrl.isNotBlank() && normalizeFilterUrl(it.originalUrl) == normalized)
+            }?.let { return it }
+        }
+
+        val normalizedName = normalizeFilterName(targetName)
+        if (normalizedName.isNotEmpty()) {
+            ordered.firstOrNull { normalizeFilterName(it.name) == normalizedName }?.let { return it }
+        }
+        return null
+    }
+
+    private fun normalizeFilterUrl(url: String): String =
+        url.trim().substringBefore("?").trimEnd('/').lowercase()
+
+    private fun normalizeFilterName(name: String): String =
+        name.trim().replace(Regex("[^a-zA-Z0-9]+"), "_").trim('_').lowercase()
 
     private fun resolveDnsServers(providerId: String?, customIps: List<String>): List<String> {
         if (customIps.isNotEmpty()) {

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import app.pwhs.blockads.data.entities.AppNamePackage
 import app.pwhs.blockads.data.entities.AppStat
 import app.pwhs.blockads.data.entities.BlockReasonRawStat
 import app.pwhs.blockads.data.entities.CountryStat
@@ -23,28 +24,31 @@ interface DnsLogDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: DnsLogEntry)
 
-    @Query("SELECT * FROM dns_logs ORDER BY timestamp DESC")
-    fun getAll(): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs ORDER BY id DESC LIMIT :limit")
+    fun getAll(limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
-    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 ORDER BY timestamp DESC")
-    fun getBlockedOnly(): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 ORDER BY id DESC LIMIT :limit")
+    fun getBlockedOnly(limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
-    @Query("SELECT * FROM dns_logs WHERE isBlocked = 0 ORDER BY timestamp DESC")
-    fun getAllowedOnly(): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs WHERE isBlocked = 0 ORDER BY id DESC LIMIT :limit")
+    fun getAllowedOnly(limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
-    @Query("SELECT * FROM dns_logs WHERE timestamp > :since ORDER BY timestamp DESC")
-    fun getAllSince(since: Long): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs WHERE timestamp > :since ORDER BY id DESC LIMIT :limit")
+    fun getAllSince(since: Long, limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
-    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 AND timestamp > :since ORDER BY timestamp DESC")
-    fun getBlockedOnlySince(since: Long): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 AND timestamp > :since ORDER BY id DESC LIMIT :limit")
+    fun getBlockedOnlySince(since: Long, limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
-    @Query("SELECT * FROM dns_logs WHERE isBlocked = 0 AND timestamp > :since ORDER BY timestamp DESC")
-    fun getAllowedOnlySince(since: Long): Flow<List<DnsLogEntry>>
+    @Query("SELECT * FROM dns_logs WHERE isBlocked = 0 AND timestamp > :since ORDER BY id DESC LIMIT :limit")
+    fun getAllowedOnlySince(since: Long, limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
     @Query("SELECT DISTINCT appName FROM dns_logs WHERE appName != '' ORDER BY appName ASC")
     fun getDistinctAppNames(): Flow<List<String>>
 
-    @Query("SELECT * FROM dns_logs ORDER BY timestamp DESC LIMIT :limit")
+    @Query("SELECT appName, MAX(packageName) AS packageName FROM dns_logs WHERE appName != '' AND packageName != '' GROUP BY appName")
+    fun getDistinctAppPackages(): Flow<List<AppNamePackage>>
+
+    @Query("SELECT * FROM dns_logs ORDER BY id DESC LIMIT :limit")
     fun getRecentLogs(limit: Int): Flow<List<DnsLogEntry>>
 
     @Query("SELECT COUNT(*) FROM dns_logs WHERE isBlocked = 1")
@@ -90,7 +94,7 @@ interface DnsLogDao {
     @Query("DELETE FROM dns_logs WHERE timestamp < :beforeTimestamp")
     suspend fun deleteLogsOlderThan(beforeTimestamp: Long): Int
 
-    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 ORDER BY timestamp DESC LIMIT :limit")
+    @Query("SELECT * FROM dns_logs WHERE isBlocked = 1 ORDER BY id DESC LIMIT :limit")
     fun getRecentBlocked(limit: Int = 5): Flow<List<DnsLogEntry>>
 
     @Query(
@@ -202,7 +206,10 @@ interface DnsLogDao {
         """
         SELECT COUNT(*) FROM dns_logs WHERE isBlocked = 1
         AND (INSTR(',' || blockedBy || ',', ',' || :reason || ',') > 0
-             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason))
+             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason)
+             OR (:reason = 'custom_rule' AND (LOWER(blockedBy) IN ('custom', 'custom_rule') OR LOWER(blockedBy) LIKE 'custom_rule:%'))
+             OR (:reason = 'firewall' AND LOWER(blockedBy) IN ('firewall', 'connection'))
+             OR (:reason = 'filter_list' AND LOWER(blockedBy) IN ('filter_list', 'ad', 'security')))
         """
     )
     fun getBlockedCountByReason(reason: String): Flow<Int>
@@ -211,7 +218,10 @@ interface DnsLogDao {
         """
         SELECT COUNT(*) FROM dns_logs WHERE isBlocked = 1 AND timestamp > :since
         AND (INSTR(',' || blockedBy || ',', ',' || :reason || ',') > 0
-             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason))
+             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason)
+             OR (:reason = 'custom_rule' AND (LOWER(blockedBy) IN ('custom', 'custom_rule') OR LOWER(blockedBy) LIKE 'custom_rule:%'))
+             OR (:reason = 'firewall' AND LOWER(blockedBy) IN ('firewall', 'connection'))
+             OR (:reason = 'filter_list' AND LOWER(blockedBy) IN ('filter_list', 'ad', 'security')))
         """
     )
     fun getBlockedCountByReasonSince(reason: String, since: Long): Flow<Int>
@@ -220,21 +230,29 @@ interface DnsLogDao {
         """
         SELECT * FROM dns_logs WHERE isBlocked = 1
         AND (INSTR(',' || blockedBy || ',', ',' || :reason || ',') > 0
-             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason))
-        ORDER BY timestamp DESC
+             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason)
+             OR (:reason = 'custom_rule' AND (LOWER(blockedBy) IN ('custom', 'custom_rule') OR LOWER(blockedBy) LIKE 'custom_rule:%'))
+             OR (:reason = 'firewall' AND LOWER(blockedBy) IN ('firewall', 'connection'))
+             OR (:reason = 'filter_list' AND LOWER(blockedBy) IN ('filter_list', 'ad', 'security')))
+        ORDER BY id DESC
+        LIMIT :limit
         """
     )
-    fun getBlockedByReason(reason: String): Flow<List<DnsLogEntry>>
+    fun getBlockedByReason(reason: String, limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
     @Query(
         """
         SELECT * FROM dns_logs WHERE isBlocked = 1 AND timestamp > :since
         AND (INSTR(',' || blockedBy || ',', ',' || :reason || ',') > 0
-             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason))
-        ORDER BY timestamp DESC
+             OR blockedBy IN (SELECT CAST(id AS TEXT) FROM filter_lists WHERE category = :reason)
+             OR (:reason = 'custom_rule' AND (LOWER(blockedBy) IN ('custom', 'custom_rule') OR LOWER(blockedBy) LIKE 'custom_rule:%'))
+             OR (:reason = 'firewall' AND LOWER(blockedBy) IN ('firewall', 'connection'))
+             OR (:reason = 'filter_list' AND LOWER(blockedBy) IN ('filter_list', 'ad', 'security')))
+        ORDER BY id DESC
+        LIMIT :limit
         """
     )
-    fun getBlockedByReasonSince(reason: String, since: Long): Flow<List<DnsLogEntry>>
+    fun getBlockedByReasonSince(reason: String, since: Long, limit: Int = DEFAULT_LOG_LIMIT): Flow<List<DnsLogEntry>>
 
     @Query(
         """
@@ -283,7 +301,8 @@ interface DnsLogDao {
     @Query(
         """
         SELECT domain, COUNT(*) AS count,
-               SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount
+               SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount,
+               MAX(appName) AS appName
         FROM dns_logs
         WHERE UPPER(countryCode) = UPPER(:countryCode) AND timestamp > :since
         GROUP BY domain
@@ -300,7 +319,8 @@ interface DnsLogDao {
     @Query(
         """
         SELECT domain, COUNT(*) AS count,
-               SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount
+               SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount,
+               MAX(appName) AS appName
         FROM dns_logs
         WHERE UPPER(countryCode) = UPPER(:countryCode)
         GROUP BY domain
@@ -312,4 +332,25 @@ interface DnsLogDao {
         countryCode: String,
         limit: Int = 10
     ): Flow<List<CountryTopDomain>>
+    @Query(
+        """
+        SELECT domain, COUNT(*) AS count,
+               SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount,
+               MAX(appName) AS appName
+        FROM dns_logs
+        WHERE packageName = :packageName
+        GROUP BY domain
+        ORDER BY blockedCount DESC, count DESC
+        LIMIT :limit
+        """
+    )
+    fun getAppTopDomains(
+        packageName: String,
+        limit: Int = 20
+    ): Flow<List<CountryTopDomain>>
+
+    companion object {
+        // Caps single-query result size safely below Android's 2MB CursorWindow limit.
+        const val DEFAULT_LOG_LIMIT = 1500
+    }
 }

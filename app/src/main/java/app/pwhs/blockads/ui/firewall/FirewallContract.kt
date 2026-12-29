@@ -39,12 +39,21 @@ data class FirewallUiState(
                 app.packageName.contains(searchQuery, ignoreCase = true)
             val matchesFilter = when (filterType) {
                 FirewallFilterType.ALL -> true
-                FirewallFilterType.BLOCKED -> app.packageName in rulesMap
-                FirewallFilterType.ALLOWED -> app.packageName !in rulesMap
+                FirewallFilterType.BLOCKED -> isBlocked(app.packageName)
+                FirewallFilterType.ALLOWED -> !isBlocked(app.packageName)
             }
             matchesSearch && matchesFilter
         }
+
+    /** A rule blocks traffic only when enabled and at least one network type is selected. */
+    fun isBlocked(packageName: String): Boolean = rulesMap[packageName]?.let { rule ->
+        rule.isEnabled && rule.hasBlockingNetwork()
+    } == true
 }
+
+/** Config toggles reflect effective blocking, not dormant flags on an off rule. */
+internal fun initialFirewallNetworkFlags(rule: FirewallRule?): Pair<Boolean, Boolean> =
+    if (rule?.isEnabled == true) rule.blockWifi to rule.blockMobileData else false to false
 
 sealed interface FirewallUiIntent {
     data class SetFirewallEnabled(val enabled: Boolean) : FirewallUiIntent
@@ -54,11 +63,12 @@ sealed interface FirewallUiIntent {
     data class ToggleAppBlock(val packageName: String) : FirewallUiIntent
     data class OpenAppConfig(val app: AppInfoData) : FirewallUiIntent
     data object CloseAppConfig : FirewallUiIntent
-    data class SaveRule(val rule: FirewallRule) : FirewallUiIntent
-    data class DeleteRule(val packageName: String) : FirewallUiIntent
+    data class SaveRule(val rule: FirewallRule, val dismissSheet: Boolean = true) : FirewallUiIntent
+    data class DeleteRule(val packageName: String, val dismissSheet: Boolean = true) : FirewallUiIntent
     data object ToggleAllUserApps : FirewallUiIntent
     data object ToggleAllSystemApps : FirewallUiIntent
     data object RefreshApps : FirewallUiIntent
+    data object ReopenPrompts : FirewallUiIntent
 }
 
 sealed interface FirewallUiEffect {

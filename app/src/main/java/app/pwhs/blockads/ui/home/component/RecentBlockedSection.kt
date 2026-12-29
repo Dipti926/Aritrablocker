@@ -1,6 +1,5 @@
 package app.pwhs.blockads.ui.home.component
 
-import android.graphics.drawable.Drawable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,7 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,12 +35,14 @@ import androidx.compose.ui.unit.dp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.entities.DnsLogEntry
 import app.pwhs.blockads.data.repository.FilterListRepository
+import app.pwhs.blockads.ui.component.rememberAppIconDrawable
 import app.pwhs.blockads.ui.home.data.RecentLogFilter
 import app.pwhs.blockads.ui.theme.AccentBlue
 import app.pwhs.blockads.ui.theme.DangerRed
 import app.pwhs.blockads.ui.theme.SecurityOrange
 import app.pwhs.blockads.ui.theme.TextSecondary
 import app.pwhs.blockads.utils.formatTimeSince
+import app.pwhs.blockads.utils.toDisplayInfo
 import com.google.accompanist.drawablepainter.rememberDrawablePainter
 
 @Composable
@@ -55,8 +55,6 @@ fun RecentBlockedSection(
     onEntryClick: (DnsLogEntry) -> Unit = {},
     onViewAllClick: () -> Unit = {},
 ) {
-    val context = LocalContext.current
-
     Column(modifier = modifier) {
         Spacer(modifier = Modifier.height(20.dp))
 
@@ -149,14 +147,10 @@ fun RecentBlockedSection(
                             entry.isBlocked -> DangerRed
                             else -> MaterialTheme.colorScheme.primary
                         }
-                        val recentAppIcon: Drawable? = remember(entry.packageName) {
-                            if (entry.packageName.isNotEmpty() && entry.packageName.contains(".")) {
-                                try {
-                                    context.packageManager.getApplicationIcon(entry.packageName)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                            } else null
+                        val recentAppIcon = rememberAppIconDrawable(entry.packageName)
+                        val unknownLabel = stringResource(R.string.log_unknown_app)
+                        val displayInfo = remember(entry, unknownLabel) {
+                            entry.toDisplayInfo(unknownLabel)
                         }
                         Row(
                             modifier = Modifier
@@ -168,7 +162,7 @@ fun RecentBlockedSection(
                             if (recentAppIcon != null) {
                                 Image(
                                     painter = rememberDrawablePainter(drawable = recentAppIcon),
-                                    contentDescription = entry.appName,
+                                    contentDescription = displayInfo.displayAppName,
                                     modifier = Modifier
                                         .size(24.dp)
                                         .clip(RoundedCornerShape(4.dp))
@@ -184,15 +178,15 @@ fun RecentBlockedSection(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = entry.domain,
+                                    text = displayInfo.title,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onBackground,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (entry.appName.isNotEmpty()) {
+                                if (displayInfo.displayAppName.isNotEmpty()) {
                                     Text(
-                                        text = entry.appName,
+                                        text = displayInfo.displayAppName,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary,
                                         maxLines = 1,

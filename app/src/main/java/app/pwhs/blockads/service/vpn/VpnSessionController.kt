@@ -8,6 +8,7 @@ import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.service.FirewallManager
 import app.pwhs.blockads.service.VpnRetryManager
 import app.pwhs.blockads.service.VpnState
+import app.pwhs.blockads.utils.AnalyticsTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +64,11 @@ class VpnSessionController(
     @Volatile var isPhysicalNetworkLost = false
         private set
     @Volatile var connectingPhase: String = ""
+
+    private fun setPhase(phase: String) {
+        connectingPhase = phase
+        status.phase.value = phase
+    }
     @Volatile var firewallManager: FirewallManager? = null
         private set
 
@@ -93,6 +99,8 @@ class VpnSessionController(
         if (s != VpnState.RUNNING && s != VpnState.STARTING) return
 
         Timber.d("Restarting VPN to apply new settings")
+        startJob?.cancel()
+        startJob = null
         restartJob?.cancel()
         restartJob = scope.launch(ioDispatcher) {
             tearDownForRestart()
@@ -114,26 +122,26 @@ class VpnSessionController(
             try {
                 val startupTime = clock()
 
-                connectingPhase = host.getString(R.string.vpn_phase_loading_filters)
+                setPhase(host.getString(R.string.vpn_phase_loading_filters))
                 host.updateNotification()
 
                 val config = engine.prepareStartupConfig()
                 firewallManager = config.firewallManager
 
-                connectingPhase = host.getString(R.string.vpn_phase_preparing_dns)
+                setPhase(host.getString(R.string.vpn_phase_preparing_dns))
                 host.updateNotification()
 
                 val httpsFilteringEnabled = appPrefs.getHttpsFilteringEnabledSnapshot()
 
                 if (startedFromBoot && !network.isNetworkAvailable()) {
-                    connectingPhase = host.getString(R.string.vpn_phase_waiting_network)
+                    setPhase(host.getString(R.string.vpn_phase_waiting_network))
                     host.updateNotification()
                     Timber.d("Waiting for network before establishing VPN tunnel...")
                     network.networkAvailableFlow.first()
                     Timber.d("Network is now available, proceeding with VPN establishment")
                 }
 
-                connectingPhase = host.getString(R.string.vpn_phase_establishing)
+                setPhase(host.getString(R.string.vpn_phase_establishing))
                 host.updateNotification()
 
                 var vpnEstablished = false
@@ -146,11 +154,13 @@ class VpnSessionController(
                             host.cancelWireGuardConfigIssue()
                         }
                         is TunnelResult.PermissionRevoked -> {
+                            AnalyticsTracker.trackVpnSession(AnalyticsTracker.VpnSessionResult.REVOKED, "permission_revoked")
                             stop(showStoppedNotification = false)
                             host.showRevokedNotification()
                             return@launch
                         }
                         is TunnelResult.InvalidWireGuardConfig -> {
+                            AnalyticsTracker.trackVpnSession(AnalyticsTracker.VpnSessionResult.FAILED, "invalid_wg_config")
                             stop(showStoppedNotification = false)
                             host.showStartFailure(tunnelRes)
                             return@launch
@@ -169,13 +179,14 @@ class VpnSessionController(
 
                 if (!vpnEstablished) {
                     Timber.e("Failed to establish VPN after ${retryManager.getMaxRetries()} attempts")
-                    connectingPhase = ""
+                    AnalyticsTracker.trackVpnSession(AnalyticsTracker.VpnSessionResult.FAILED, "establish_failed")
+                    setPhase("")
                     stop()
                     return@launch
                 }
 
                 retryManager.reset()
-                connectingPhase = ""
+                setPhase("")
                 val resumedFromReconnect = isReconnecting && vpnStartTime > 0L
                 isReconnecting = false
                 status.state.value = VpnState.RUNNING
@@ -189,6 +200,14 @@ class VpnSessionController(
 
                 val startupElapsed = clock() - startupTime
                 Timber.d("VPN startup completed in ${startupElapsed}ms")
+                val routingMode = appPrefs.getRoutingModeSnapshot()
+                AnalyticsTracker.syncSessionContext(
+                    routingMode = routingMode,
+                    dnsProtocol = config.dnsProtocol.name,
+                    httpsEnabled = httpsFilteringEnabled,
+                )
+                AnalyticsTracker.trackVpnSession(AnalyticsTracker.VpnSessionResult.STARTED)
+                AnalyticsTracker.trackVpnStartupDuration(startupElapsed, routingMode)
 
                 val cachedTotal = dnsLogDao.getBlockedCountSync().toLong()
                 allTimeBlockedCount.set(cachedTotal)
@@ -205,6 +224,7 @@ class VpnSessionController(
                 engine.configure(config)
                 engine.startFilterUpdateWatcher(this)
 
+                if (!isActive || status.state.value != VpnState.RUNNING) return@launch
                 vpnInterface?.let { pfd ->
                     engine.startTunnel(pfd, resolvedWgConfigJson, httpsFilteringEnabled)
                 }
@@ -213,6 +233,7 @@ class VpnSessionController(
                 Timber.d("VPN startup cancelled")
             } catch (e: Exception) {
                 Timber.e(e, "VPN startup failed")
+                AnalyticsTracker.trackVpnSession(AnalyticsTracker.VpnSessionResult.FAILED, e.javaClass.simpleName)
                 stop()
             }
         }
@@ -230,6 +251,7 @@ class VpnSessionController(
         restartJob?.cancel()
         restartJob = null
         status.state.value = VpnState.STOPPING
+        setPhase(host.getString(R.string.vpn_phase_closing_tunnel))
         isReconnecting = false
         isPhysicalNetworkLost = false
         network.cancelNetworkSwitch()
@@ -248,6 +270,7 @@ class VpnSessionController(
             }
             vpnInterface = null
 
+            setPhase(host.getString(R.string.vpn_phase_stopping_engine))
             val goStop = scope.launch(NonCancellable + ioDispatcher) { engine.stop() }
             if (withTimeoutOrNull(GO_STOP_TIMEOUT_MS) { goStop.join() } == null) {
                 Timber.w("Go tunnel stop still running after ${GO_STOP_TIMEOUT_MS}ms — finishing shutdown anyway")
@@ -258,6 +281,7 @@ class VpnSessionController(
                     Timber.w("Shutdown superseded by ${status.state.value} — leaving the new session alone")
                     return@withContext
                 }
+                setPhase(host.getString(R.string.vpn_phase_clearing_network))
                 host.stopForeground(removeNotification = true)
                 if (showStoppedNotification) {
                     host.showStoppedNotification()
@@ -270,6 +294,8 @@ class VpnSessionController(
             host.scheduleStopFinalization {
                 if (status.state.value == VpnState.STOPPING) {
                     status.state.value = VpnState.STOPPED
+        setPhase("")
+                    setPhase("")
                     status.lastStoppedTimestamp = clock()
                     status.privateDnsStrict.value = false
                     Timber.d("VPN fully stopped (OS transport cleared)")
@@ -284,6 +310,7 @@ class VpnSessionController(
         Timber.w("VPN revoked by system or another VPN app")
         host.showRevokedNotification()
         status.state.value = VpnState.STOPPED
+        setPhase("")
         status.lastStoppedTimestamp = 0L
         status.privateDnsStrict.value = false
         isReconnecting = false
@@ -326,6 +353,7 @@ class VpnSessionController(
     fun onDestroy() {
         if (status.state.value != VpnState.STOPPING) {
             status.state.value = VpnState.STOPPED
+        setPhase("")
             status.lastStoppedTimestamp = clock()
         }
         status.privateDnsStrict.value = false

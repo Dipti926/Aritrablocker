@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,15 +39,28 @@ func (r *Resolver) queryDoH(rawQuery []byte, dohURL string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), queryTimeoutDoH)
 		req = req.WithContext(ctx)
 
-		resp, err = r.httpClient.Do(req)
+		client := r.getHTTPClient()
+		resp, err = client.Do(req)
 		if err == nil {
 			defer cancel()
 			break
 		}
 
 		cancel()
+		if isTimeoutErr(err) {
+			// Abandon potentially blackholed HTTP/2 TCP connections after a handover
+			// so the next query dials a fresh socket instead of piling onto the dead one.
+			r.rotateHTTPClient(staleHTTPResetCooldown)
+			return nil, fmt.Errorf("DoH request failed: %w", err)
+		}
+
 		errStr := err.Error()
-		if strings.Contains(errStr, "EOF") && attempt == 1 {
+		if attempt == 1 && (strings.Contains(errStr, "EOF") ||
+			strings.Contains(errStr, "reset by peer") ||
+			strings.Contains(errStr, "broken pipe") ||
+			strings.Contains(errStr, "use of closed") ||
+			strings.Contains(errStr, "network is unreachable")) {
+			r.rotateHTTPClient(0)
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
@@ -63,6 +77,9 @@ func (r *Resolver) queryDoH(rawQuery []byte, dohURL string) ([]byte, error) {
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
 	if err != nil {
+		if isTimeoutErr(err) {
+			r.rotateHTTPClient(staleHTTPResetCooldown)
+		}
 		return nil, fmt.Errorf("DoH read: %w", err)
 	}
 
@@ -102,9 +119,23 @@ func (r *Resolver) queryDoT(rawQuery []byte, server string) ([]byte, error) {
 		}
 	}
 
-	conn, err := dialer.Dial("tcp", net.JoinHostPort(targetIP, port))
-	if err != nil {
-		return nil, fmt.Errorf("DoT dial: %w", err)
+	var conn net.Conn
+	if portNum, err := strconv.Atoi(port); err == nil && portNum > 0 {
+		if ip := net.ParseIP(targetIP); ip != nil {
+			if proxyConn, used, dialErr := r.dialProxy(ip, portNum); used {
+				if dialErr != nil {
+					return nil, fmt.Errorf("DoT proxy dial: %w", dialErr)
+				}
+				conn = proxyConn
+			}
+		}
+	}
+	if conn == nil {
+		var err error
+		conn, err = dialer.Dial("tcp", net.JoinHostPort(targetIP, port))
+		if err != nil {
+			return nil, fmt.Errorf("DoT dial: %w", err)
+		}
 	}
 
 	tlsConn := tls.Client(conn, &tls.Config{
@@ -141,53 +172,96 @@ func (r *Resolver) queryDoT(rawQuery []byte, server string) ([]byte, error) {
 	return respBuf, nil
 }
 
+// frameDoQQuery builds a 2-byte length-prefixed RFC 9250 payload with Message ID = 0
+// without mutating rawQuery.
+func frameDoQQuery(rawQuery []byte) []byte {
+	payload := make([]byte, 2+len(rawQuery))
+	binary.BigEndian.PutUint16(payload[:2], uint16(len(rawQuery)))
+	copy(payload[2:], rawQuery)
+	// RFC 9250 §4.2.1: Message ID MUST be set to 0 on DoQ queries.
+	payload[2] = 0
+	payload[3] = 0
+	return payload
+}
+
+// unframeDoQResponse strips the optional 2-byte length prefix and restores the client's
+// original DNS Transaction ID.
+func unframeDoQResponse(respData []byte, origID0, origID1 byte) []byte {
+	resp := respData
+	if len(respData) >= 2 {
+		respLen := binary.BigEndian.Uint16(respData[:2])
+		if int(respLen) == len(respData)-2 {
+			resp = respData[2:]
+		}
+	}
+	if len(resp) >= 2 {
+		out := make([]byte, len(resp))
+		copy(out, resp)
+		out[0] = origID0
+		out[1] = origID1
+		return out
+	}
+	return resp
+}
+
 // queryDoQ sends a DNS query via DNS-over-QUIC (RFC 9250).
 func (r *Resolver) queryDoQ(rawQuery []byte, doqURL string) ([]byte, error) {
+	if len(rawQuery) < 2 {
+		return nil, fmt.Errorf("DoQ query too short: %d bytes", len(rawQuery))
+	}
 	host, port := parseDoQURL(doqURL)
 	if host == "" {
 		return nil, fmt.Errorf("invalid DoQ URL: %s", doqURL)
 	}
+
+	origID0, origID1 := rawQuery[0], rawQuery[1]
+	payload := frameDoQQuery(rawQuery)
 
 	conn, err := r.getOrCreateQUICConn(host, port)
 	if err != nil {
 		return nil, fmt.Errorf("DoQ connection: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeoutDoQ)
-	defer cancel()
-
-	stream, err := conn.OpenStreamSync(ctx)
+	deadline := time.Now().Add(queryTimeoutDoQ)
+	resp, err := doQExchange(conn, payload, deadline)
 	if err != nil {
-		r.resetQUICConn()
+		r.resetQUICConnIf(conn)
 		conn, err = r.getOrCreateQUICConn(host, port)
 		if err != nil {
 			return nil, fmt.Errorf("DoQ reconnect: %w", err)
 		}
-		stream, err = conn.OpenStreamSync(ctx)
+		resp, err = doQExchange(conn, payload, time.Now().Add(queryTimeoutDoQ))
 		if err != nil {
-			return nil, fmt.Errorf("DoQ stream: %w", err)
+			r.resetQUICConnIf(conn)
+			return nil, err
 		}
 	}
 
-	lenBuf := make([]byte, 2)
-	binary.BigEndian.PutUint16(lenBuf, uint16(len(rawQuery)))
-	if _, err := stream.Write(append(lenBuf, rawQuery...)); err != nil {
+	return unframeDoQResponse(resp, origID0, origID1), nil
+}
+
+func doQExchange(conn *quic.Conn, payload []byte, deadline time.Time) ([]byte, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("DoQ stream: %w", err)
+	}
+	_ = stream.SetDeadline(deadline)
+
+	if _, err := stream.Write(payload); err != nil {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
 		return nil, fmt.Errorf("DoQ write: %w", err)
 	}
-	stream.Close()
+	_ = stream.Close()
 
 	respData, err := io.ReadAll(io.LimitReader(stream, 65535))
 	if err != nil {
+		stream.CancelRead(0)
 		return nil, fmt.Errorf("DoQ read: %w", err)
 	}
-
-	if len(respData) >= 2 {
-		respLen := binary.BigEndian.Uint16(respData[:2])
-		if int(respLen) == len(respData)-2 {
-			return respData[2:], nil
-		}
-	}
-
 	return respData, nil
 }
 
@@ -196,9 +270,10 @@ func (r *Resolver) getOrCreateQUICConn(host, port string) (*quic.Conn, error) {
 	defer r.quicMu.Unlock()
 
 	addr := net.JoinHostPort(host, port)
-	if r.quicConn != nil && r.quicServer == addr {
+	if r.quicConn != nil && r.quicServer == addr && r.quicConn.Context().Err() == nil {
 		return r.quicConn, nil
 	}
+	r.closeQUICLocked()
 
 	targetIP := host
 	if net.ParseIP(host) == nil {
@@ -242,25 +317,49 @@ func (r *Resolver) getOrCreateQUICConn(host, port string) (*quic.Conn, error) {
 
 	transport := &quic.Transport{Conn: udpConn}
 	conn, err := transport.Dial(ctx, udpAddr, tlsConf, &quic.Config{
-		MaxIdleTimeout: 30 * time.Second,
+		MaxIdleTimeout:  30 * time.Second,
+		KeepAlivePeriod: 15 * time.Second,
 	})
 	if err != nil {
-		udpConn.Close()
+		_ = transport.Close()
+		_ = udpConn.Close()
 		return nil, fmt.Errorf("DoQ dial: %w", err)
 	}
 
 	r.quicConn = conn
+	r.quicTransport = transport
+	r.quicUDPConn = udpConn
 	r.quicServer = addr
 	return conn, nil
+}
+
+func (r *Resolver) closeQUICLocked() {
+	if r.quicConn != nil {
+		_ = r.quicConn.CloseWithError(quic.ApplicationErrorCode(0), "reset")
+		r.quicConn = nil
+	}
+	if r.quicTransport != nil {
+		_ = r.quicTransport.Close()
+		r.quicTransport = nil
+	}
+	if r.quicUDPConn != nil {
+		_ = r.quicUDPConn.Close()
+		r.quicUDPConn = nil
+	}
+	r.quicServer = ""
 }
 
 func (r *Resolver) resetQUICConn() {
 	r.quicMu.Lock()
 	defer r.quicMu.Unlock()
+	r.closeQUICLocked()
+}
 
-	if r.quicConn != nil {
-		r.quicConn.CloseWithError(quic.ApplicationErrorCode(0), "reset")
-		r.quicConn = nil
+func (r *Resolver) resetQUICConnIf(expected *quic.Conn) {
+	r.quicMu.Lock()
+	defer r.quicMu.Unlock()
+	if r.quicConn == expected {
+		r.closeQUICLocked()
 	}
 }
 
@@ -281,65 +380,18 @@ func parseDoQURL(url string) (host, port string) {
 	return host, port
 }
 
-type protectedDialer struct {
-	protectFn func(fd int) bool
-	resolver  *Resolver
-}
-
-func (d *protectedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{
-		Timeout: connectTimeout,
-		Control: func(network, address string, c syscall.RawConn) error {
-			if d.protectFn != nil {
-				return c.Control(func(fd uintptr) {
-					d.protectFn(int(fd))
-				})
-			}
-			return nil
-		},
-	}
-
-	targetAddr := addr
-	host, port, err := net.SplitHostPort(addr)
+func isTimeoutErr(err error) bool {
 	if err == nil {
-		if net.ParseIP(host) == nil {
-			targetIP := resolveBootstrapIP(host, d.resolver)
-			if targetIP != "" {
-				targetAddr = net.JoinHostPort(targetIP, port)
-			}
-		}
+		return false
 	}
-
-	return dialer.DialContext(ctx, network, targetAddr)
-}
-
-func resolveBootstrapIP(host string, r *Resolver) string {
-	if r != nil {
-		r.mu.RLock()
-		primary := r.primaryServer
-		dohURL := r.dohURL
-		r.mu.RUnlock()
-		if net.ParseIP(primary) != nil && dohURL != "" {
-			if u, err := url.Parse(dohURL); err == nil && strings.EqualFold(u.Hostname(), host) {
-				return primary
-			}
-		}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
-	switch strings.ToLower(host) {
-	case "cloudflare-dns.com", "one.one.one.one", "1dot1dot1dot1.cloudflare-dns.com", "family.cloudflare-dns.com", "odoh.cloudflare-dns.com":
-		return "1.1.1.1"
-	case "dns.google":
-		return "8.8.8.8"
-	case "dns.quad9.net":
-		return "9.9.9.9"
-	case "dns.adguard-dns.com", "dns.adguard.com":
-		return "94.140.14.14"
-	case "doh.opendns.com", "dns.opendns.com":
-		return "208.67.222.222"
-	case "doh.familyshield.opendns.com":
-		return "208.67.222.123"
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
 	}
-	return ""
+	return strings.Contains(err.Error(), "deadline exceeded")
 }
 
 // queryDoH3 sends a DNS query via DNS-over-HTTP/3 (RFC 9114 / RFC 8484 over HTTP/3).
@@ -367,7 +419,8 @@ func (r *Resolver) queryDoH3(rawQuery []byte, dohURL string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), queryTimeoutDoH)
 		req = req.WithContext(ctx)
 
-		resp, err = r.h3Client.Do(req)
+		client := r.getH3Client()
+		resp, err = client.Do(req)
 		if err == nil {
 			defer cancel()
 			break

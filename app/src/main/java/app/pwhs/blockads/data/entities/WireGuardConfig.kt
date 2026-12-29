@@ -21,6 +21,26 @@ data class WireGuardConfig(
 
     fun toJson(): String = json.encodeToString(this)
 
+    suspend fun resolveEndpoints(): WireGuardConfig {
+        val resolvedPeers = peers.map { peer ->
+            val endpoint = peer.endpoint ?: return@map peer
+            val lastColon = endpoint.lastIndexOf(':')
+            if (lastColon <= 0) return@map peer
+
+            val host = endpoint.substring(0, lastColon).trim().removeSurrounding("[", "]")
+            val port = endpoint.substring(lastColon + 1).trim()
+
+            val resolved = app.pwhs.blockads.utils.DnsResolverUtils.resolveHost(host)
+            if (resolved != null) {
+                val formattedHost = if (resolved.contains(":")) "[$resolved]" else resolved
+                peer.copy(endpoint = "$formattedHost:$port")
+            } else {
+                peer
+            }
+        }
+        return copy(peers = resolvedPeers)
+    }
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -49,10 +69,24 @@ data class WireGuardInterface(
     val h1: Long? = null,
     val h2: Long? = null,
     val h3: Long? = null,
-    val h4: Long? = null
+    val h4: Long? = null,
+    val headerProtectionKey: String? = null,
+    val randomTrailers: Boolean? = null,
+    val disableCookies: Boolean? = null,
+    val contentPaddingAddition: String? = null,
+    val rekeyAfterTime: String? = null,
+    val rekeyTimeout: String? = null,
+    val rejectAfterTime: String? = null,
+    val keepaliveTimeout: String? = null,
+    val maxHandshakeAttempts: String? = null,
+    val i1: String? = null,
+    val i2: String? = null,
+    val i3: String? = null,
+    val i4: String? = null,
+    val i5: String? = null
 ) {
     val isAmnezia: Boolean
-        get() = jc != null || s1 != null || h1 != null
+        get() = jc != null || s1 != null || h1 != null || headerProtectionKey != null || i1 != null
 }
 
 /**

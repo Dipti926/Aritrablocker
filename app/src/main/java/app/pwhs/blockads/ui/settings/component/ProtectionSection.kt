@@ -1,28 +1,18 @@
 package app.pwhs.blockads.ui.settings.component
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.datastore.AppPreferences
@@ -30,19 +20,19 @@ import app.pwhs.blockads.data.datastore.AppPreferences
 @Composable
 fun ProtectionSection(
     autoReconnect: Boolean,
-    routingMode: String,
     safeSearchEnabled: Boolean,
     youtubeRestrictedMode: Boolean,
+    aiDomainShieldEnabled: Boolean,
+    aiModelVersion: String? = null,
+    isDownloadingAiModel: Boolean = false,
     dnsResponseType: String,
     upstreamDNS: String,
     onSetAutoReconnect: (Boolean) -> Unit,
-    onSetRoutingMode: (Boolean) -> Unit,
     onSetSafeSearchEnabled: (Boolean) -> Unit,
     onSetYoutubeRestrictedMode: (Boolean) -> Unit,
+    onNavigateToAiShield: () -> Unit,
     onShowDnsResponseTypeDialog: () -> Unit,
     onNavigateToDNSProvider: () -> Unit,
-    onNavigateToWireGuardImport: () -> Unit,
-    onNavigateToHttpsFiltering: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val dividerColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.08f)
@@ -82,39 +72,7 @@ fun ProtectionSection(
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
 
-                // 3. HTTPS Filtering
-                SettingItem(
-                    iconPainter = painterResource(R.drawable.ic_settings_https),
-                    iconTint = Color(0xFF7C3AED),
-                    title = stringResource(R.string.https_filtering_title) + " (BETA)",
-                    desc = stringResource(R.string.https_filtering_settings_desc),
-                    onClick = onNavigateToHttpsFiltering
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
-
-                // 4. Proxy & VPN (fdroid) or Filter Rules (store)
-                if (app.pwhs.blockads.BuildConfig.IS_STORE) {
-                    SettingItem(
-                        iconPainter = painterResource(R.drawable.ic_shield),
-                        iconTint = Color(0xFF7C3AED),
-                        title = stringResource(R.string.settings_category_filters),
-                        desc = stringResource(R.string.settings_category_filters_desc),
-                        onClick = onNavigateToWireGuardImport
-                    )
-                } else {
-                    SettingItem(
-                        iconPainter = painterResource(R.drawable.ic_settings_wireguard),
-                        iconTint = Color(0xFF7C3AED),
-                        title = stringResource(R.string.proxy_vpn_title),
-                        desc = stringResource(R.string.proxy_vpn_subtitle),
-                        onClick = onNavigateToWireGuardImport
-                    )
-                }
-
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
-
-                // 5. Auto-reconnect
+                // 3. Auto-reconnect
                 SettingsToggleItem(
                     iconPainter = painterResource(R.drawable.ic_settings_auto_reconnect),
                     iconTint = Color(0xFF2563EB),
@@ -126,7 +84,7 @@ fun ProtectionSection(
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
 
-                // 6. Safe Search
+                // 4. Safe Search
                 SettingsToggleItem(
                     iconPainter = painterResource(R.drawable.ic_settings_safesearch),
                     iconTint = Color(0xFF059669),
@@ -138,7 +96,7 @@ fun ProtectionSection(
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
 
-                // 8. YouTube Restricted
+                // 5. YouTube Restricted
                 SettingsToggleItem(
                     iconPainter = painterResource(R.drawable.ic_settings_youtube),
                     iconTint = Color(0xFFE11D48),
@@ -150,14 +108,19 @@ fun ProtectionSection(
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
 
-                // 9. Root Proxy
-                SettingsToggleItem(
-                    iconPainter = painterResource(R.drawable.ic_settings_root_proxy),
+                // 6. On-Device AI Domain Shield (Beta) -> Dedicated Management Screen
+                val aiStatus = when {
+                    isDownloadingAiModel -> "..."
+                    aiDomainShieldEnabled -> aiModelVersion ?: "ON"
+                    else -> null
+                }
+                SettingItem(
+                    icon = Icons.Rounded.AutoAwesome,
                     iconTint = Color(0xFF7C3AED),
-                    title = stringResource(R.string.settings_root_proxy),
-                    subtitle = stringResource(R.string.settings_root_proxy_desc),
-                    isChecked = routingMode == AppPreferences.ROUTING_MODE_ROOT,
-                    onCheckedChange = onSetRoutingMode
+                    title = stringResource(R.string.settings_ai_domain_shield),
+                    desc = stringResource(R.string.settings_ai_domain_shield_desc),
+                    statusValue = aiStatus,
+                    onClick = onNavigateToAiShield
                 )
             }
         }

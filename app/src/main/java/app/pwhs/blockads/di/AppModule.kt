@@ -10,6 +10,7 @@ import app.pwhs.blockads.data.repository.CustomFilterManager
 import app.pwhs.blockads.data.repository.FilterListRepository
 import app.pwhs.blockads.ui.dnsprovider.DnsProviderViewModel
 import app.pwhs.blockads.ui.filter.detail.FilterDetailViewModel
+import app.pwhs.blockads.ui.filter.overlap.FilterOverlapViewModel
 import app.pwhs.blockads.ui.filter.FilterSetupViewModel
 import app.pwhs.blockads.ui.home.HomeViewModel
 import app.pwhs.blockads.ui.logs.LogViewModel
@@ -27,12 +28,15 @@ import app.pwhs.blockads.ui.proxyvpn.ProxyVpnViewModel
 import app.pwhs.blockads.ui.httpsfiltering.HttpsFilteringViewModel
 import app.pwhs.blockads.ui.httpsfiltering.wizard.CertInstallationWizardViewModel
 import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.engine.cio.endpoint
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logger
 import io.ktor.client.plugins.logging.Logging
+import io.ktor.http.HttpMethod
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import org.koin.android.ext.koin.androidApplication
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.viewModel
@@ -43,12 +47,21 @@ val appModule = module {
 
     // HTTP Client
     single {
-        HttpClient(CIO) {
+        HttpClient(OkHttp) {
             engine {
-                requestTimeout = 60_000
-                endpoint {
-                    connectTimeout = 30_000
+                config {
+                    connectTimeout(30, TimeUnit.SECONDS)
+                    readTimeout(60, TimeUnit.SECONDS)
+                    writeTimeout(60, TimeUnit.SECONDS)
+                    retryOnConnectionFailure(true)
                 }
+            }
+
+            install(HttpRequestRetry) {
+                retryOnExceptionIf(maxRetries = 2) { request, cause ->
+                    request.method == HttpMethod.Get && cause is IOException
+                }
+                exponentialDelay(base = 2.0, baseDelayMs = 500)
             }
 
             install(Logging) {
@@ -64,6 +77,7 @@ val appModule = module {
             install(HttpTimeout) {
                 requestTimeoutMillis = 60_000
                 connectTimeoutMillis = 30_000
+                socketTimeoutMillis = 60_000
             }
 
             install(io.ktor.client.plugins.websocket.WebSockets)
@@ -86,8 +100,13 @@ val appModule = module {
     // Preferences
     single { AppPreferences(androidContext()) }
 
+    // Interactive firewall prompt & default-deny monitor for new installs
+    single { app.pwhs.blockads.service.FirewallPromptManager(androidContext(), get()) }
+    single { app.pwhs.blockads.service.NewAppFirewallMonitor(androidContext(), get(), get()) }
+
     // Repository
     single { FilterDownloadManager(androidContext(), get()) }
+    single { app.pwhs.blockads.data.remote.AiModelDownloadManager(androidContext(), get()) }
     single {
         FilterListRepository(
             context = androidContext(),
@@ -95,7 +114,8 @@ val appModule = module {
             whitelistDomainDao = get(),
             customDnsRuleDao = get(),
             client = get(),
-            downloadManager = get()
+            downloadManager = get(),
+            appPreferences = get()
         )
     }
     single { CustomFilterApi(get()) }
@@ -164,7 +184,8 @@ val appModule = module {
             customDnsRuleDao = get(),
             firewallRuleDao = get(),
             configDao = get(),
-            filterRepo = get()
+            filterRepo = get(),
+            elementRuleDao = get()
         )
     }
     viewModel {
@@ -177,6 +198,15 @@ val appModule = module {
             customDnsRuleDao = get(),
             firewallRuleDao = get(),
             backupManager = get(),
+            aiModelDownloadManager = get(),
+            application = androidApplication()
+        )
+    }
+    viewModel {
+        app.pwhs.blockads.ui.settings.aishield.AiShieldViewModel(
+            appPrefs = get(),
+            filterRepo = get(),
+            downloadManager = get(),
             application = androidApplication()
         )
     }
@@ -208,8 +238,7 @@ val appModule = module {
     viewModel {
         DnsProviderViewModel(
             appPrefs = get(),
-            application = androidApplication(),
-            configDao = get()
+            application = androidApplication()
         )
     }
     viewModel {
@@ -229,6 +258,20 @@ val appModule = module {
         FirewallViewModel(
             appPrefs = get(),
             firewallRuleDao = get(),
+            promptManager = get(),
+            application = androidApplication()
+        )
+    }
+    viewModel {
+        app.pwhs.blockads.ui.firewall.settings.FirewallSettingsViewModel(
+            appPrefs = get(),
+            promptManager = get(),
+            application = androidApplication()
+        )
+    }
+    viewModel {
+        app.pwhs.blockads.ui.firewall.prompt.FirewallPromptViewModel(
+            promptManager = get(),
             application = androidApplication()
         )
     }
@@ -244,11 +287,17 @@ val appModule = module {
         )
     }
     viewModel {
+        FilterOverlapViewModel(
+            filterListDao = get(),
+            application = androidApplication()
+        )
+    }
+    viewModel {
         DomainRulesViewModel(
             whitelistDomainDao = get(),
             customDnsRuleDao = get(),
             filterRepo = get(),
-            configDao = get(),
+            appPrefs = get(),
             application = androidApplication()
         )
     }
@@ -321,6 +370,27 @@ val appModule = module {
     viewModel {
         app.pwhs.blockads.ui.dnsprovider.leak.DnsLeakTestViewModel(
             dnsLeakRepository = get()
+        )
+    }
+    single {
+        app.pwhs.blockads.service.tailscale.TaildropTransferManager(
+            context = androidContext()
+        )
+    }
+    viewModel {
+        app.pwhs.blockads.ui.tailscale.TailscaleViewModel(
+            application = androidApplication(),
+            taildropTransferManager = get(),
+        )
+    }
+    viewModel {
+        app.pwhs.blockads.ui.updates.UpdatesViewModel(
+            updateController = get(),
+            filterListRepository = get(),
+            filterListDao = get(),
+            geoIpManager = get(),
+            aiModelDownloadManager = get(),
+            appPrefs = get(),
         )
     }
 }

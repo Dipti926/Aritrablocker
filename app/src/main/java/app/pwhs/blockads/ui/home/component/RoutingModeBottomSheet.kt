@@ -1,5 +1,10 @@
 package app.pwhs.blockads.ui.home.component
 
+import app.pwhs.blockads.domain.RoutingCapabilities
+import app.pwhs.blockads.ui.component.AppModalBottomSheet
+import app.pwhs.blockads.ui.component.CountryFlag
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,17 +31,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,9 +45,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.pwhs.blockads.R
 import app.pwhs.blockads.data.datastore.AppPreferences
+import app.pwhs.blockads.data.entities.ProxyProfile
 import app.pwhs.blockads.data.entities.ShadowsocksProfile
 import app.pwhs.blockads.data.entities.WireGuardProfile
 import app.pwhs.blockads.data.geoip.GeoIpLookup
@@ -61,16 +65,25 @@ fun RoutingModeBottomSheet(
     currentMode: String,
     isRootAvailable: Boolean,
     activeWgProfile: WireGuardProfile?,
+    activeProxyProfile: ProxyProfile?,
     activeSsProfile: ShadowsocksProfile?,
     activeProxyType: String,
     onSelectMode: (String) -> Unit,
     onConfigureProxyVpn: () -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    rootOutboundProxyEnabled: Boolean = false,
+    onSelectCaptureMode: ((Boolean) -> Unit)? = null,
+    onToggleProxyTunnel: ((Boolean) -> Unit)? = null,
+    quickModesState: QuickModesState? = null,
+    onToggleQuickHttps: (() -> Unit)? = null,
+    onToggleQuickTailscale: (() -> Unit)? = null,
+    onToggleQuickFirewall: (() -> Unit)? = null,
+    onToggleQuickAiShield: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -113,71 +126,43 @@ fun RoutingModeBottomSheet(
                     Text(
                         text = stringResource(R.string.routing_mode_sheet_desc),
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // 1. Local VPN Mode
+            val isRootMode = RoutingCapabilities.isRootCaptureMode(currentMode)
+            val isProxyTunnelOn = RoutingCapabilities.isProxyTunnelActive(currentMode, rootOutboundProxyEnabled)
+
+            // Section 1: Protection Mode (Local VPN vs Root Mode)
+            Text(
+                text = stringResource(R.string.routing_mode_section_engine),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+            )
+
             RoutingModeCard(
                 icon = Icons.Default.VpnLock,
                 iconTint = MaterialTheme.colorScheme.primary,
                 title = stringResource(R.string.routing_mode_local_vpn_title),
                 description = stringResource(R.string.routing_mode_local_vpn_desc),
                 badge = stringResource(R.string.routing_mode_recommended),
-                isSelected = currentMode == AppPreferences.ROUTING_MODE_DIRECT,
+                isSelected = !isRootMode,
                 onClick = {
-                    onSelectMode(AppPreferences.ROUTING_MODE_DIRECT)
-                }
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // 2. Proxy & VPN Mode (Unified WireGuard + Outline / Shadowsocks)
-            val isProxyMode = currentMode == AppPreferences.ROUTING_MODE_PROXY_VPN ||
-                currentMode == AppPreferences.ROUTING_MODE_WIREGUARD ||
-                currentMode == AppPreferences.ROUTING_MODE_SHADOWSOCKS
-
-            val isWg = activeProxyType == AppPreferences.PROXY_TYPE_WIREGUARD || currentMode == AppPreferences.ROUTING_MODE_WIREGUARD
-            val hasActiveProfile = if (isWg) activeWgProfile != null else activeSsProfile != null
-
-            val proxyStatusText = if (isWg && activeWgProfile != null) {
-                val endpoint = activeWgProfile.config.peers.firstOrNull()?.endpoint.orEmpty()
-                val cc = WireGuardGeoIpHelper.getCountryCodeFast(endpoint, activeWgProfile.name)
-                val flag = cc?.let { GeoIpLookup.countryCodeToEmoji(it) }.orEmpty()
-                if (flag.isNotEmpty()) "$flag ${activeWgProfile.name} (WireGuard)" else "${activeWgProfile.name} (WireGuard)"
-            } else if (!isWg && activeSsProfile != null) {
-                val cc = WireGuardGeoIpHelper.getCountryCodeFast(activeSsProfile.server, activeSsProfile.tag)
-                val flag = cc?.let { GeoIpLookup.countryCodeToEmoji(it) }.orEmpty()
-                if (flag.isNotEmpty()) "$flag ${activeSsProfile.displayName} (Outline)" else "${activeSsProfile.displayName} (Outline)"
-            } else {
-                stringResource(R.string.routing_mode_no_proxy_profile)
-            }
-
-            RoutingModeCard(
-                icon = if (isWg) Icons.Default.Security else Icons.Default.VpnKey,
-                iconTint = if (isWg) AccentBlue else Color(0xFF0D9488),
-                title = stringResource(R.string.routing_mode_proxy_vpn_title),
-                description = stringResource(R.string.routing_mode_proxy_vpn_desc),
-                statusText = proxyStatusText,
-                statusColor = if (hasActiveProfile) MaterialTheme.colorScheme.primary else DangerRed,
-                actionLabel = stringResource(R.string.routing_mode_configure_proxy),
-                onAction = onConfigureProxyVpn,
-                isSelected = isProxyMode,
-                onClick = {
-                    if (hasActiveProfile) {
-                        onSelectMode(AppPreferences.ROUTING_MODE_PROXY_VPN)
+                    if (onSelectCaptureMode != null) {
+                        onSelectCaptureMode(false)
                     } else {
-                        onConfigureProxyVpn()
+                        onSelectMode(AppPreferences.ROUTING_MODE_DIRECT)
                     }
                 }
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 3. Root Proxy Mode
             RoutingModeCard(
                 icon = Icons.Default.Bolt,
                 iconTint = Color(0xFF7C3AED),
@@ -188,12 +173,106 @@ fun RoutingModeBottomSheet(
                 } else {
                     stringResource(R.string.routing_mode_root_unavailable)
                 },
-                statusColor = if (isRootAvailable) MaterialTheme.colorScheme.primary else DangerRed,
-                isSelected = currentMode == AppPreferences.ROUTING_MODE_ROOT,
+                statusColor = if (isRootAvailable) MaterialTheme.colorScheme.primary else TextSecondary,
+                isSelected = isRootMode,
                 onClick = {
-                    onSelectMode(AppPreferences.ROUTING_MODE_ROOT)
+                    if (onSelectCaptureMode != null) {
+                        onSelectCaptureMode(true)
+                    } else {
+                        onSelectMode(AppPreferences.ROUTING_MODE_ROOT)
+                    }
                 }
             )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Section 2: Remote Tunnel (independent Proxy & VPN switch)
+            Text(
+                text = stringResource(R.string.routing_mode_section_outbound),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+            )
+
+            val resolvedProfile: Triple<String, String, String?>? = remember(
+                activeProxyType,
+                currentMode,
+                activeWgProfile,
+                activeProxyProfile,
+                activeSsProfile
+            ) {
+                val prefersWg = activeProxyType == AppPreferences.PROXY_TYPE_WIREGUARD ||
+                    currentMode == AppPreferences.ROUTING_MODE_WIREGUARD
+
+                if (prefersWg && !isRootMode && activeWgProfile != null) {
+                    val endpoint = activeWgProfile.config.peers.firstOrNull()?.endpoint.orEmpty()
+                    val cc = WireGuardGeoIpHelper.getCountryCodeFast(endpoint, activeWgProfile.name)
+                    Triple(activeWgProfile.name, "WireGuard", cc)
+                } else if (activeProxyProfile != null) {
+                    val cc = WireGuardGeoIpHelper.getCountryCodeFast(activeProxyProfile.server, activeProxyProfile.displayName)
+                    Triple(activeProxyProfile.displayName, formatProtocolName(activeProxyProfile.protocol.name), cc)
+                } else if (activeSsProfile != null) {
+                    val cc = WireGuardGeoIpHelper.getCountryCodeFast(activeSsProfile.server, activeSsProfile.tag)
+                    Triple(activeSsProfile.displayName, "Shadowsocks", cc)
+                } else if (activeWgProfile != null) {
+                    val endpoint = activeWgProfile.config.peers.firstOrNull()?.endpoint.orEmpty()
+                    val cc = WireGuardGeoIpHelper.getCountryCodeFast(endpoint, activeWgProfile.name)
+                    Triple(activeWgProfile.name, "WireGuard", cc)
+                } else {
+                    null
+                }
+            }
+
+            val hasActiveProfile = resolvedProfile != null
+            val isWgOnlyInRoot = isRootMode && resolvedProfile?.second == "WireGuard"
+            val isWg = resolvedProfile?.second == "WireGuard"
+
+            val proxyStatusText = when {
+                isWgOnlyInRoot -> stringResource(R.string.routing_mode_wg_needs_vpn)
+                resolvedProfile != null -> "${resolvedProfile.first} • ${resolvedProfile.second}"
+                else -> stringResource(R.string.routing_mode_no_proxy_profile)
+            }
+            val proxyStatusColor = when {
+                isWgOnlyInRoot -> MaterialTheme.colorScheme.error
+                hasActiveProfile -> MaterialTheme.colorScheme.primary
+                else -> DangerRed
+            }
+            val toggleHandler: (Boolean) -> Unit = { enabled ->
+                if (!hasActiveProfile && enabled) {
+                    onConfigureProxyVpn()
+                } else if (onToggleProxyTunnel != null) {
+                    onToggleProxyTunnel(enabled)
+                } else {
+                    onSelectMode(if (enabled) AppPreferences.ROUTING_MODE_PROXY_VPN else AppPreferences.ROUTING_MODE_DIRECT)
+                }
+            }
+
+            RoutingModeCard(
+                icon = if (isWg) Icons.Default.Security else Icons.Default.VpnKey,
+                iconTint = if (isWg) AccentBlue else Color(0xFF0D9488),
+                title = stringResource(R.string.routing_mode_proxy_vpn_title),
+                description = stringResource(R.string.routing_mode_proxy_vpn_desc),
+                statusText = proxyStatusText,
+                statusCountryCode = if (isWgOnlyInRoot) null else resolvedProfile?.third,
+                statusColor = proxyStatusColor,
+                onConfigure = onConfigureProxyVpn,
+                isSelected = isProxyTunnelOn,
+                useSwitch = true,
+                switchEnabled = !isWgOnlyInRoot || isProxyTunnelOn,
+                onClick = { toggleHandler(!isProxyTunnelOn) }
+            )
+
+            if (quickModesState != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                RoutingQuickModesSection(
+                    state = quickModesState,
+                    onToggleHttps = { onToggleQuickHttps?.invoke() },
+                    onToggleTailscale = { onToggleQuickTailscale?.invoke() },
+                    onToggleFirewall = { onToggleQuickFirewall?.invoke() },
+                    onToggleAiShield = { onToggleQuickAiShield?.invoke() },
+                )
+            }
         }
     }
 }
@@ -209,20 +288,22 @@ private fun RoutingModeCard(
     modifier: Modifier = Modifier,
     badge: String? = null,
     statusText: String? = null,
+    statusCountryCode: String? = null,
     statusColor: Color? = null,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null
+    onConfigure: (() -> Unit)? = null,
+    useSwitch: Boolean = false,
+    switchEnabled: Boolean = true,
 ) {
     val borderColor = if (isSelected) {
         MaterialTheme.colorScheme.primary
     } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
     }
 
     val containerColor = if (isSelected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f)
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)
     } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
     }
 
     Card(
@@ -234,104 +315,131 @@ private fun RoutingModeCard(
         colors = CardDefaults.cardColors(containerColor = containerColor),
         border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor)
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(iconTint.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(iconTint.copy(alpha = 0.15f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (badge != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = badge,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    if (statusText != null && statusColor != null) {
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = statusColor,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
-
-                RadioButton(
-                    selected = isSelected,
-                    onClick = onClick
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.width(12.dp))
 
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
-            )
-
-            if (actionLabel != null && onAction != null) {
-                Spacer(modifier = Modifier.height(6.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    TextButton(onClick = onAction) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (badge != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (statusText != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (!statusCountryCode.isNullOrBlank()) {
+                            CountryFlag(countryCode = statusCountryCode, size = 15.dp)
+                        }
                         Text(
-                            text = actionLabel,
-                            style = MaterialTheme.typography.labelMedium
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor ?: TextSecondary,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
+
+            if (onConfigure != null) {
+                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(
+                    onClick = onConfigure,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = stringResource(R.string.routing_mode_configure_proxy),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (useSwitch) {
+                LiquidGlassSwitch(
+                    checked = isSelected,
+                    enabled = switchEnabled,
+                    onCheckedChange = { onClick() }
+                )
+            } else {
+                RadioButton(
+                    selected = isSelected,
+                    onClick = onClick,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
+    }
+}
+
+private fun formatProtocolName(raw: String): String {
+    return when (raw.trim().uppercase()) {
+        "VLESS" -> "VLESS"
+        "VMESS" -> "VMess"
+        "TROJAN" -> "Trojan"
+        "TUIC" -> "TUIC"
+        "HYSTERIA2", "HY2" -> "Hysteria 2"
+        "MASQUE" -> "MASQUE"
+        "SHADOWSOCKS", "SS" -> "Shadowsocks"
+        "WIREGUARD", "WG" -> "WireGuard"
+        "AMNEZIAWG", "AWG" -> "AmneziaWG"
+        else -> raw.lowercase().replaceFirstChar { it.uppercase() }
     }
 }

@@ -11,6 +11,9 @@
   <a href="https://github.com/pass-with-high-score/blockads-android/releases">
     <img src="https://img.shields.io/github/downloads/pass-with-high-score/blockads-android/total">
   </a>
+  <a href="https://sentry.io/">
+    <img src="https://img.shields.io/badge/Sponsored%20by-Sentry-362D59?logo=sentry&logoColor=white" alt="Sponsored by Sentry">
+  </a>
   <br><br>
   <h4>Download</h4>
   <a href="https://f-droid.org/packages/app.pwhs.blockads">
@@ -36,6 +39,8 @@
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/4.png" width="200">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/5.png" width="200">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/6.png" width="200">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/7.png" width="200">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/8.png" width="200">
 </div>
 
 ---
@@ -71,14 +76,21 @@
 
 Join our community:  
 [![Reddit](https://img.shields.io/badge/Reddit-Join%20Community-orange?logo=reddit)](https://www.reddit.com/r/BlockAds/)
-[![Telegram](https://img.shields.io/badge/Telegram-Join%20Chat-blue?logo=telegram)](https://t.me/blockads_android)
+[![Telegram Channel](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/blockads_android)
+[![Telegram](https://img.shields.io/badge/Telegram-Join%20Chat-blue?logo=telegram)](https://t.me/blockads_android_chat)
 
-## Sponsor
+## Sponsors
 
 If you enjoy BlockAds, consider supporting the project! Your sponsorship helps us maintain and
 improve the app.
 
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤️-red?logo=github-sponsors)](https://github.com/sponsors/pass-with-high-score)
+
+### Sponsored by
+
+[![Sentry](https://img.shields.io/badge/Sentry-Application%20Monitoring-362D59?style=for-the-badge&logo=sentry&logoColor=white)](https://sentry.io/)
+
+Thanks to [Sentry](https://sentry.io/) for sponsoring opt-in crash reporting and error monitoring for BlockAds!
 
 ## Build Instructions
 

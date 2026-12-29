@@ -20,22 +20,23 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,13 +65,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.component.rememberIsExpandedLayout
 import app.pwhs.blockads.ui.onboarding.component.CompletionStep
-import app.pwhs.blockads.ui.onboarding.component.CrashReportingStep
-import app.pwhs.blockads.ui.onboarding.component.DnsServerStep
+import app.pwhs.blockads.ui.onboarding.component.OnboardingHeroPane
 import app.pwhs.blockads.ui.onboarding.component.OnboardingPageContent
-import app.pwhs.blockads.ui.onboarding.component.PermissionStep
+import app.pwhs.blockads.ui.onboarding.component.QuickSetupStep
 import app.pwhs.blockads.ui.onboarding.data.OnboardingPage
-import app.pwhs.blockads.ui.theme.AccentBlue
 import app.pwhs.blockads.utils.AppConstants.TOTAL_PAGES
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
@@ -86,6 +86,7 @@ fun OnboardingScreen(
     val scope = rememberCoroutineScope()
 
     val selectedDnsProvider by viewModel.selectedDnsProvider.collectAsStateWithLifecycle()
+    val crashReportingOptIn by viewModel.crashReportingOptIn.collectAsStateWithLifecycle()
 
     val pagerState = rememberPagerState(pageCount = { TOTAL_PAGES })
     val isLastPage = pagerState.currentPage == TOTAL_PAGES - 1
@@ -138,9 +139,9 @@ fun OnboardingScreen(
         intent1.resolveActivity(context.packageManager) != null || intent2.resolveActivity(context.packageManager) != null
     }
 
-    fun skipToHome() {
+    fun finishOnboarding(skipped: Boolean) {
         scope.launch {
-            viewModel.completeOnboarding()
+            viewModel.completeOnboarding(skipped = skipped)
             onNavigateToHome()
         }
     }
@@ -156,7 +157,7 @@ fun OnboardingScreen(
                         enter = fadeIn(),
                         exit = fadeOut()
                     ) {
-                        TextButton(onClick = { skipToHome() }) {
+                        TextButton(onClick = { finishOnboarding(skipped = true) }) {
                             Text(
                                 text = stringResource(R.string.onboarding_skip),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -170,171 +171,218 @@ fun OnboardingScreen(
             )
         }
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // Pager content
+        val renderPager: @Composable (Boolean, Modifier) -> Unit = { isTwoPane, pagerModifier ->
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.weight(1f)
+                modifier = pagerModifier
             ) { page ->
                 when (page) {
                     // Step 1: Welcome + Privacy promise
                     0 -> OnboardingPageContent(
-                        OnboardingPage(
+                        page = OnboardingPage(
                             icon = Icons.Filled.Shield,
                             title = stringResource(R.string.onboarding_title_1),
-                            description = stringResource(R.string.onboarding_desc_1)
-                        )
+                            description = stringResource(R.string.onboarding_desc_1),
+                        ),
+                        isTwoPane = isTwoPane,
                     )
-                    // Step 2: DNS server
-                    1 -> DnsServerStep(
-                        selectedProvider = selectedDnsProvider,
-                        onProviderSelect = { viewModel.selectDnsProvider(it) }
-                    )
-                    // Step 3: VPN permission
-                    2 -> PermissionStep(
-                        icon = Icons.Filled.VpnKey,
-                        title = stringResource(R.string.onboarding_vpn_title),
-                        description = stringResource(R.string.onboarding_vpn_desc),
-                        buttonText = stringResource(R.string.onboarding_vpn_grant),
-                        isGranted = vpnPermissionGranted,
-                        grantedText = stringResource(R.string.onboarding_permission_granted),
-                        onRequestPermission = {
+                    // Step 2: Permissions checklist + quick DNS picker
+                    1 -> QuickSetupStep(
+                        vpnPermissionGranted = vpnPermissionGranted,
+                        onRequestVpnPermission = {
                             val intent = VpnService.prepare(context)
                             if (intent != null) {
                                 vpnPermissionLauncher.launch(intent)
                             } else {
                                 vpnPermissionGranted = true
                             }
-                        }
-                    )
-                    // Step 4: Notification permission (Android 13+)
-                    3 -> PermissionStep(
-                        icon = Icons.Filled.Notifications,
-                        title = stringResource(R.string.onboarding_notification_title),
-                        description = stringResource(R.string.onboarding_notification_desc),
-                        buttonText = stringResource(R.string.onboarding_notification_grant),
-                        accentColor = AccentBlue,
-                        isGranted = notificationPermissionGranted,
-                        grantedText = stringResource(R.string.onboarding_permission_granted),
-                        onRequestPermission = {
+                        },
+                        showNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                        notificationPermissionGranted = notificationPermissionGranted,
+                        onRequestNotificationPermission = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationPermissionLauncher.launch(
-                                    Manifest.permission.POST_NOTIFICATIONS
-                                )
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             } else {
                                 notificationPermissionGranted = true
                             }
-                        }
-                    )
-                    // Step 5: Battery optimization
-                    4 -> PermissionStep(
-                        icon = Icons.Filled.BatteryChargingFull,
-                        title = stringResource(R.string.onboarding_battery_title),
-                        description = stringResource(R.string.onboarding_battery_desc),
-                        buttonText = if (isBatteryOptSupported) {
-                            stringResource(R.string.onboarding_battery_grant)
-                        } else {
-                            stringResource(R.string.onboarding_battery_unsupported)
                         },
-                        accentColor = MaterialTheme.colorScheme.primary,
-                        isGranted = batteryOptimizationExcluded,
-                        grantedText = stringResource(R.string.onboarding_permission_granted),
-                        isSupported = isBatteryOptSupported,
-                        onRequestPermission = {
+                        isBatteryOptSupported = isBatteryOptSupported,
+                        batteryOptimizationExcluded = batteryOptimizationExcluded,
+                        onRequestBatteryOptimization = {
                             try {
                                 @Suppress("BatteryLife")
-                                val intent =
-                                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                        data = "package:${context.packageName}".toUri()
-                                    }
+                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                    data = "package:${context.packageName}".toUri()
+                                }
                                 batteryOptLauncher.launch(intent)
-                            } catch (e: Exception) {
-                                try {
-                                    val fallbackIntent =
-                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                    batteryOptLauncher.launch(fallbackIntent)
-                                } catch (e2: Exception) {
-                                    e2.printStackTrace()
+                            } catch (_: Exception) {
+                                runCatching {
+                                    batteryOptLauncher.launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                                 }
                             }
-                        }
+                        },
+                        selectedProvider = selectedDnsProvider,
+                        onProviderSelect = { viewModel.selectDnsProvider(it) },
+                        isTwoPane = isTwoPane,
                     )
-                    // Step 6: Crash Reporting Options
-                    5 -> CrashReportingStep(
-                        onOptInChoiceMade = { isOptIn ->
-                            viewModel.setCrashReportingEnabled(isOptIn)
-                            scope.launch {
-                                pagerState.animateScrollToPage(6)
+                    // Step 3: Ready + transparent crash reporting opt-in
+                    else -> CompletionStep(
+                        crashReportingEnabled = crashReportingOptIn,
+                        onToggleCrashReporting = { viewModel.setCrashReportingEnabled(it) },
+                        isTwoPane = isTwoPane,
+                    )
+                }
+            }
+        }
+
+        val onNextClick: () -> Unit = {
+            if (isLastPage) {
+                finishOnboarding(skipped = false)
+            } else {
+                scope.launch {
+                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                }
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            val isTwoPane = rememberIsExpandedLayout(maxWidth)
+
+            if (isTwoPane) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 32.dp, vertical = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(32.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OnboardingHeroPane(
+                        currentPage = pagerState.currentPage,
+                        totalPages = TOTAL_PAGES,
+                        modifier = Modifier
+                            .weight(0.42f)
+                            .fillMaxHeight()
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(0.58f)
+                            .fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        renderPager(
+                            true,
+                            Modifier
+                                .weight(1f)
+                                .widthIn(max = 560.dp)
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 560.dp)
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OnboardingPageIndicators(pagerState = pagerState)
+
+                            Button(
+                                onClick = onNextClick,
+                                modifier = Modifier
+                                    .widthIn(min = 160.dp, max = 220.dp)
+                                    .height(52.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Text(
+                                    text = if (isLastPage) stringResource(R.string.onboarding_get_started)
+                                    else stringResource(R.string.onboarding_next),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
-                    )
-                    // Completion
-                    6 -> CompletionStep()
-                }
-            }
-
-            // Page indicators
-            Row(
-                modifier = Modifier.padding(vertical = 24.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                repeat(TOTAL_PAGES) { index ->
-                    val isSelected = pagerState.currentPage == index
-                    val width by animateFloatAsState(
-                        targetValue = if (isSelected) 24f else 8f,
-                        animationSpec = tween(300), label = "indicator_width"
-                    )
-                    val color by animateColorAsState(
-                        targetValue = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                        animationSpec = tween(300), label = "indicator_color"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 4.dp)
-                            .height(8.dp)
-                            .width(width.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                    )
-                }
-            }
-
-            // Action button
-            Button(
-                onClick = {
-                    if (isLastPage) {
-                        skipToHome()
-                    } else {
-                        scope.launch {
-                            pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                        }
                     }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White
-                )
-            ) {
-                Text(
-                    text = if (isLastPage) stringResource(R.string.onboarding_get_started)
-                    else stringResource(R.string.onboarding_next),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    renderPager(false, Modifier.weight(1f))
 
-            Spacer(modifier = Modifier.height(24.dp))
+                    OnboardingPageIndicators(
+                        pagerState = pagerState,
+                        modifier = Modifier.padding(vertical = 24.dp)
+                    )
+
+                    Button(
+                        onClick = onNextClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    ) {
+                        Text(
+                            text = if (isLastPage) stringResource(R.string.onboarding_get_started)
+                            else stringResource(R.string.onboarding_next),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OnboardingPageIndicators(
+    pagerState: PagerState,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(TOTAL_PAGES) { index ->
+            val isSelected = pagerState.currentPage == index
+            val width by animateFloatAsState(
+                targetValue = if (isSelected) 24f else 8f,
+                animationSpec = tween(300),
+                label = "indicator_width"
+            )
+            val color by animateColorAsState(
+                targetValue = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                animationSpec = tween(300),
+                label = "indicator_color"
+            )
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .height(8.dp)
+                    .width(width.dp)
+                    .clip(CircleShape)
+                    .background(color)
+            )
         }
     }
 }

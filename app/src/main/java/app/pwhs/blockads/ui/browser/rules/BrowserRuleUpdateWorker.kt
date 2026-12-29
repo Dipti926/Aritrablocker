@@ -8,6 +8,8 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import app.pwhs.blockads.service.ServiceController
+import kotlinx.coroutines.CancellationException
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import timber.log.Timber
@@ -50,12 +52,21 @@ class BrowserRuleUpdateWorker(
     override suspend fun doWork(): Result {
         return try {
             Timber.d("Starting background browser rule update work")
-            val result = repository.checkAndUpdate()
-            if (result.isSuccess) {
+            val rulesResult = repository.checkAndUpdate()
+            val modulesResult = repository.checkAndUpdateModules()
+            if (rulesResult.getOrDefault(false) || modulesResult.getOrDefault(false)) {
+                val adapter = ServiceController.activeTunnelAdapter
+                if (adapter != null && adapter.isEngineRunning()) {
+                    adapter.updateCosmeticRules()
+                }
+            }
+            if (rulesResult.isSuccess) {
                 Result.success()
             } else {
                 Result.retry()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Timber.e(e, "Browser rule update worker failed")
             Result.retry()

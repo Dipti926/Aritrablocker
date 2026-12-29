@@ -22,11 +22,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import app.pwhs.blockads.data.datastore.AppPreferences
+import app.pwhs.blockads.utils.AnalyticsTracker
 import app.pwhs.blockads.ui.browser.elementrules.ElementRulesScreen
 import app.pwhs.blockads.ui.theme.BlockadsTheme
 import app.pwhs.blockads.utils.LocaleHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,7 +55,9 @@ class BrowserActivity : ComponentActivity() {
 
     override fun attachBaseContext(newBase: Context) {
         val appPrefs = AppPreferences(newBase)
-        val savedLang = runBlocking { appPrefs.appLanguage.first() }
+        val savedLang = runBlocking(Dispatchers.IO) {
+            withTimeoutOrNull(500L) { appPrefs.appLanguage.first() } ?: AppPreferences.LANGUAGE_SYSTEM
+        }
         super.attachBaseContext(LocaleHelper.wrapContext(newBase, savedLang))
     }
 
@@ -72,6 +77,11 @@ class BrowserActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AnalyticsTracker.trackFeature(
+            AnalyticsTracker.TrackedFeature.IN_APP_BROWSER,
+            AnalyticsTracker.FeatureAction.OPENED,
+        )
+        AnalyticsTracker.trackScreenView(AnalyticsTracker.TrackedScreen.BROWSER)
 
         android.webkit.WebView.setWebContentsDebuggingEnabled(true)
 

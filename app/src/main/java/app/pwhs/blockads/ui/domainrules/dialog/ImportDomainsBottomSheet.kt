@@ -38,7 +38,6 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -51,13 +50,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pwhs.blockads.R
+import app.pwhs.blockads.ui.component.AppModalBottomSheet
 import app.pwhs.blockads.ui.domainrules.DomainRuleParser
 import app.pwhs.blockads.ui.theme.TextSecondary
 import timber.log.Timber
@@ -71,7 +71,7 @@ fun ImportDomainsBottomSheet(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var isAllow by remember { mutableStateOf(initialIsAllow) }
@@ -96,7 +96,7 @@ fun ImportDomainsBottomSheet(
         DomainRuleParser.parseDomains(rawContent)
     }
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         modifier = modifier
@@ -229,7 +229,8 @@ fun ImportDomainsBottomSheet(
 
                 OutlinedButton(
                     onClick = {
-                        val text = clipboardManager.getText()?.text
+                        val text = clipboard.nativeClipboard.primaryClip
+                            ?.getItemAt(0)?.text?.toString()
                         if (!text.isNullOrBlank()) {
                             rawContent = if (rawContent.isBlank()) text else "$rawContent\n$text"
                         }

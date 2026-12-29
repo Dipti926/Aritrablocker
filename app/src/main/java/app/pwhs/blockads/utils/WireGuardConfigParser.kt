@@ -48,6 +48,20 @@ object WireGuardConfigParser {
         var h2: Long? = null
         var h3: Long? = null
         var h4: Long? = null
+        var headerProtectionKey: String? = null
+        var randomTrailers: Boolean? = null
+        var disableCookies: Boolean? = null
+        var contentPaddingAddition: String? = null
+        var rekeyAfterTime: String? = null
+        var rekeyTimeout: String? = null
+        var rejectAfterTime: String? = null
+        var keepaliveTimeout: String? = null
+        var maxHandshakeAttempts: String? = null
+        var i1: String? = null
+        var i2: String? = null
+        var i3: String? = null
+        var i4: String? = null
+        var i5: String? = null
 
         // Peer accumulator
         data class PeerBuilder(
@@ -101,7 +115,7 @@ object WireGuardConfigParser {
                     when (key.lowercase()) {
                         "privatekey" -> privateKey = value
                         "address" -> addresses.addAll(
-                            value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                            value.split(",").map { WireGuardValidators.normalizeAddress(it) }.filter { it.isNotEmpty() }
                         )
                         "listenport" -> listenPort = value.toIntOrNull()
                         "dns" -> dns.addAll(
@@ -118,6 +132,20 @@ object WireGuardConfigParser {
                         "h2" -> h2 = value.toLongOrNull()
                         "h3" -> h3 = value.toLongOrNull()
                         "h4" -> h4 = value.toLongOrNull()
+                        "headerprotectionkey", "header_protection_key" -> headerProtectionKey = value
+                        "randomtrailers", "random_trailers" -> randomTrailers = parseAmneziaBool(value)
+                        "disablecookies", "disable_cookies" -> disableCookies = parseAmneziaBool(value)
+                        "contentpaddingaddition", "content_padding_addition" -> contentPaddingAddition = value
+                        "rekeyaftertime", "rekey_after_time" -> rekeyAfterTime = value
+                        "rekeytimeout", "rekey_timeout" -> rekeyTimeout = value
+                        "rejectaftertime", "reject_after_time" -> rejectAfterTime = value
+                        "keepalivetimeout", "keepalive_timeout" -> keepaliveTimeout = value
+                        "maxhandshakeattempts", "max_handshake_attempts" -> maxHandshakeAttempts = value
+                        "i1" -> i1 = value
+                        "i2" -> i2 = value
+                        "i3" -> i3 = value
+                        "i4" -> i4 = value
+                        "i5" -> i5 = value
                     }
                 }
                 Section.PEER -> {
@@ -170,7 +198,21 @@ object WireGuardConfigParser {
                 h1 = h1,
                 h2 = h2,
                 h3 = h3,
-                h4 = h4
+                h4 = h4,
+                headerProtectionKey = headerProtectionKey,
+                randomTrailers = randomTrailers,
+                disableCookies = disableCookies,
+                contentPaddingAddition = contentPaddingAddition,
+                rekeyAfterTime = rekeyAfterTime,
+                rekeyTimeout = rekeyTimeout,
+                rejectAfterTime = rejectAfterTime,
+                keepaliveTimeout = keepaliveTimeout,
+                maxHandshakeAttempts = maxHandshakeAttempts,
+                i1 = i1,
+                i2 = i2,
+                i3 = i3,
+                i4 = i4,
+                i5 = i5
             ),
             peers = parsedPeers
         )
@@ -204,7 +246,7 @@ object WireGuardConfigParser {
             }
         }
 
-        val addresses = queryParams["address"]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+        val addresses = queryParams["address"]?.split(",")?.map { WireGuardValidators.normalizeAddress(it) }?.filter { it.isNotEmpty() }
             ?: listOf("10.0.0.2/32")
         val publicKey = queryParams["publickey"] ?: throw IllegalArgumentException("Missing publickey query param")
         val presharedKey = queryParams["presharedkey"]
@@ -293,4 +335,61 @@ object WireGuardConfigParser {
         }
         return String(bytes, StandardCharsets.UTF_8)
     }
+
+    private fun parseAmneziaBool(v: String): Boolean =
+        v.equals("on", ignoreCase = true) ||
+        v.equals("true", ignoreCase = true) ||
+        v.equals("yes", ignoreCase = true) ||
+        v.equals("1") ||
+        v.equals("enabled", ignoreCase = true)
+
+    fun format(config: WireGuardConfig): String = buildString {
+        val iface = config.interfaceConfig
+        appendLine("[Interface]")
+        appendLine("PrivateKey = ${iface.privateKey}")
+        if (iface.address.isNotEmpty()) {
+            appendLine("Address = ${iface.address.joinToString(", ")}")
+        }
+        iface.listenPort?.let { appendLine("ListenPort = $it") }
+        if (iface.dns.isNotEmpty()) {
+            appendLine("DNS = ${iface.dns.joinToString(", ")}")
+        }
+        iface.jc?.let { appendLine("Jc = $it") }
+        iface.jmin?.let { appendLine("Jmin = $it") }
+        iface.jmax?.let { appendLine("Jmax = $it") }
+        iface.s1?.let { appendLine("S1 = $it") }
+        iface.s2?.let { appendLine("S2 = $it") }
+        iface.s3?.let { appendLine("S3 = $it") }
+        iface.s4?.let { appendLine("S4 = $it") }
+        iface.h1?.let { appendLine("H1 = $it") }
+        iface.h2?.let { appendLine("H2 = $it") }
+        iface.h3?.let { appendLine("H3 = $it") }
+        iface.h4?.let { appendLine("H4 = $it") }
+        iface.headerProtectionKey?.let { appendLine("HeaderProtectionKey = $it") }
+        iface.randomTrailers?.let { appendLine("RandomTrailers = $it") }
+        iface.disableCookies?.let { appendLine("DisableCookies = $it") }
+        iface.contentPaddingAddition?.let { appendLine("ContentPaddingAddition = $it") }
+        iface.rekeyAfterTime?.let { appendLine("RekeyAfterTime = $it") }
+        iface.rekeyTimeout?.let { appendLine("RekeyTimeout = $it") }
+        iface.rejectAfterTime?.let { appendLine("RejectAfterTime = $it") }
+        iface.keepaliveTimeout?.let { appendLine("KeepaliveTimeout = $it") }
+        iface.maxHandshakeAttempts?.let { appendLine("MaxHandshakeAttempts = $it") }
+        iface.i1?.let { appendLine("I1 = $it") }
+        iface.i2?.let { appendLine("I2 = $it") }
+        iface.i3?.let { appendLine("I3 = $it") }
+        iface.i4?.let { appendLine("I4 = $it") }
+        iface.i5?.let { appendLine("I5 = $it") }
+
+        for (peer in config.peers) {
+            appendLine()
+            appendLine("[Peer]")
+            appendLine("PublicKey = ${peer.publicKey}")
+            peer.presharedKey?.takeIf { it.isNotEmpty() }?.let { appendLine("PresharedKey = $it") }
+            peer.endpoint?.takeIf { it.isNotEmpty() }?.let { appendLine("Endpoint = $it") }
+            if (peer.allowedIPs.isNotEmpty()) {
+                appendLine("AllowedIPs = ${peer.allowedIPs.joinToString(", ")}")
+            }
+            peer.persistentKeepalive?.let { appendLine("PersistentKeepalive = $it") }
+        }
+    }.trimEnd()
 }

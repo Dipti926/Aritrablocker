@@ -6,6 +6,9 @@ import app.pwhs.blockads.data.dao.FilterListDao
 import app.pwhs.blockads.data.dao.WhitelistDomainDao
 import app.pwhs.blockads.data.entities.FilterList
 import app.pwhs.blockads.data.remote.FilterDownloadManager
+import app.pwhs.blockads.utils.AiDomainClassifier
+import app.pwhs.blockads.utils.AnalyticsTracker
+import io.sentry.SpanStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsChannel
@@ -28,16 +31,48 @@ class FilterListRepository(
     private val customDnsRuleDao: CustomDnsRuleDao,
     private val client: HttpClient,
     private val downloadManager: FilterDownloadManager,
-    private val seeder: FilterListSeeder = FilterListSeeder(context, filterListDao, client)
+    private val appPreferences: app.pwhs.blockads.data.datastore.AppPreferences? = null,
+    private val seeder: FilterListSeeder = FilterListSeeder(context, filterListDao, client, appPreferences)
 ) {
 
     companion object {
         private const val CACHE_DIR = "filter_cache"
+        private const val FILTER_CACHE_SCHEMA_MARKER = ".filter_cache_v713"
+        private const val FILTER_MODULES_SCHEMA_MARKER = ".filter_modules_v730"
+        private const val COMPILED_SIGNATURE_FILE = ".compiled_signature_v1"
         const val BLOCK_REASON_CUSTOM_RULE = "CUSTOM_RULE"
         const val BLOCK_REASON_FILTER_LIST = "FILTER_LIST"
         const val BLOCK_REASON_SECURITY = "SECURITY"
         const val BLOCK_REASON_FIREWALL = "FIREWALL"
         const val BLOCK_REASON_UPSTREAM_DNS = "upstream_dns"
+        const val BLOCK_REASON_AI_SHIELD = AiDomainClassifier.BLOCK_REASON_AI_SHIELD
+    }
+
+    @Volatile
+    var aiDomainShieldEnabled: Boolean = false
+
+    @Volatile
+    var aiDomainShieldThreshold: Float = AiDomainClassifier.DEFAULT_THRESHOLD
+
+    @Volatile
+    private var aiClassifierLoaded: Boolean = false
+
+    @Volatile
+    private var aiClassifier: AiDomainClassifier? = null
+
+    private fun isBlockedByAi(domain: String): Boolean {
+        if (!aiDomainShieldEnabled) return false
+        if (!aiClassifierLoaded) {
+            aiClassifierLoaded = true
+            aiClassifier = AiDomainClassifier.getOrLoad(context)
+        }
+        val verdict = aiClassifier?.classify(domain) ?: return false
+        return verdict.score >= aiDomainShieldThreshold
+    }
+
+    fun reloadAiClassifier() {
+        aiClassifier = AiDomainClassifier.reload(context)
+        aiClassifierLoaded = aiClassifier != null
     }
 
     // Paths to pre-compiled binary files for Go Native Engine (CSV strings)
@@ -53,6 +88,14 @@ class FilterListRepository(
     @Volatile
     private var securityBloomPaths: String = ""
 
+    @Volatile
+    private var ipBlocklistPaths: String = ""
+
+    fun getIpBlocklistPaths(): String = ipBlocklistPaths
+
+    @Volatile
+    private var lastCompiledSignature: String = ""
+
     private val loadMutex = Mutex()
 
     init {
@@ -60,8 +103,9 @@ class FilterListRepository(
     }
 
     private val whitelistedDomains = ConcurrentHashMap.newKeySet<String>()
-    private val customBlockDomains = ConcurrentHashMap.newKeySet<String>()
-    private val customAllowDomains = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var customRuleMatcher: CustomRuleMatcher = CustomRuleMatcher.EMPTY
 
     private val _domainCountFlow = MutableStateFlow(0)
     val domainCountFlow: StateFlow<Int> = _domainCountFlow.asStateFlow()
@@ -79,6 +123,11 @@ class FilterListRepository(
 
     fun getCosmeticCssPath(): String? {
         val file = File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css")
+        return if (file.exists() && file.length() > 0) file.absolutePath else null
+    }
+
+    fun getFilterModulesPath(): String? {
+        val file = File(context.filesDir, "$CACHE_DIR/filter_modules.json")
         return if (file.exists() && file.length() > 0) file.absolutePath else null
     }
 
@@ -114,34 +163,62 @@ class FilterListRepository(
     }
 
     fun isBlocked(domain: String): Boolean {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return false
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return true
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return false
-        return false
+        return when (customRuleMatcher.matchGlobal(domain)) {
+            CustomRuleMatcher.MATCH_ALLOW -> false
+            CustomRuleMatcher.MATCH_BLOCK -> true
+            else -> {
+                if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return false
+                isBlockedByAi(domain)
+            }
+        }
     }
 
     fun hasCustomRule(domain: String): Long {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return 0L
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return 0L
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return 1L
-        return -1L
+        return when (customRuleMatcher.matchGlobal(domain)) {
+            CustomRuleMatcher.MATCH_ALLOW -> 0L
+            CustomRuleMatcher.MATCH_BLOCK -> {
+                if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) 0L else 1L
+            }
+            else -> {
+                if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) {
+                    0L
+                } else if (isBlockedByAi(domain)) {
+                    1L
+                } else {
+                    -1L
+                }
+            }
+        }
+    }
+
+    fun checkAppRule(domain: String, packageName: String): Long {
+        return customRuleMatcher.matchApp(domain, packageName).toLong()
     }
 
     fun getBlockReason(domain: String): String {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return ""
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return BLOCK_REASON_CUSTOM_RULE
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return ""
-        return ""
+        return when (customRuleMatcher.matchGlobal(domain)) {
+            CustomRuleMatcher.MATCH_ALLOW -> ""
+            CustomRuleMatcher.MATCH_BLOCK -> BLOCK_REASON_CUSTOM_RULE
+            else -> {
+                if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) {
+                    ""
+                } else if (isBlockedByAi(domain)) {
+                    BLOCK_REASON_AI_SHIELD
+                } else {
+                    ""
+                }
+            }
+        }
     }
 
     suspend fun loadCustomRules() {
-        val blockDomains = customDnsRuleDao.getBlockDomains()
-        val allowDomains = customDnsRuleDao.getAllowDomains()
-        customBlockDomains.clear()
-        customBlockDomains.addAll(blockDomains.map { it.lowercase() })
-        customAllowDomains.clear()
-        customAllowDomains.addAll(allowDomains.map { it.lowercase() })
-        Timber.d("Loaded ${customBlockDomains.size} block + ${customAllowDomains.size} allow custom rules")
+        val enabledRules = customDnsRuleDao.getEnabledRules()
+        val compiled = CustomRuleMatcher.compile(enabledRules)
+        customRuleMatcher = compiled
+        Timber.d(
+            "Loaded ${compiled.globalBlockCount} block + ${compiled.globalAllowCount} allow custom rules, " +
+                "${compiled.appRuleSetCount} per-app rule sets"
+        )
     }
 
     suspend fun loadWhitelist() {
@@ -151,49 +228,72 @@ class FilterListRepository(
         Timber.d("Loaded ${whitelistedDomains.size} whitelisted domains")
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Seeding & Remote Sync
-    // ────────────────────────────────────────────────────────────────────
+    suspend fun seedDefaultsIfNeeded(allowInStore: Boolean = false): Boolean = seeder.seedDefaultsIfNeeded(allowInStore)
 
-    /**
-     * Seeds default filter lists from bundled assets and syncs with remote compiler API.
-     */
-    suspend fun seedDefaultsIfNeeded() {
-        seeder.seedDefaultsIfNeeded()
+    suspend fun fetchAndSyncRemoteFilterLists(allowInStore: Boolean = false): Boolean = seeder.fetchAndSyncRemoteFilterLists(allowInStore)
+
+    internal fun parseRemoteFilterJson(json: String): List<app.pwhs.blockads.data.remote.models.FilterList> =
+        seeder.parseFilterJson(json)
+
+    private suspend fun invalidateLegacyFilterCacheIfNeeded() {
+        val modulesMarker = File(context.filesDir, FILTER_MODULES_SCHEMA_MARKER)
+        if (!modulesMarker.exists()) {
+            // Force re-merge of filter_modules.json with stricter global block-path sanitization (#364).
+            runCatching {
+                File(context.filesDir, "$CACHE_DIR/filter_modules.json").delete()
+                invalidateCompiledSidecarCache()
+                modulesMarker.writeText("730")
+            }
+        }
+        val marker = File(context.filesDir, FILTER_CACHE_SCHEMA_MARKER)
+        if (marker.exists()) return
+        try {
+            File(context.filesDir, CACHE_DIR).deleteRecursively()
+            lastCompiledSignature = ""
+            val remoteDir = File(context.filesDir, "remote_filters").apply { mkdirs() }
+            val allFilters = filterListDao.getAllSync()
+            val localFilters = allFilters.filter { it.trieUrl.startsWith("local://") }
+            val localIds = localFilters.map { it.id }.toSet()
+
+            remoteDir.listFiles()?.forEach { file ->
+                val idPrefix = file.name.substringBefore('.').toLongOrNull()
+                if (file.name.endsWith(".modules.json") || idPrefix == null || idPrefix !in localIds) {
+                    file.delete()
+                }
+            }
+
+            val compiler = CustomFilterLocalCompiler(context, client, filterListDao)
+            for (filter in localFilters) {
+                val rawUrl = filter.originalUrl.ifEmpty { filter.url }.trim()
+                if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                    runCatching { compiler.recompileOrUpdateLocally(filter) }
+                }
+            }
+
+            marker.writeText("713")
+            Timber.d("Invalidated legacy filter cache and wrote $FILTER_CACHE_SCHEMA_MARKER")
+        } catch (t: Throwable) {
+            Timber.w(t, "Failed to invalidate legacy filter cache")
+        }
     }
 
-    /**
-     * Fetches the remote filter_lists.json and syncs pre-compiled URLs to the local DB.
-     */
-    suspend fun fetchAndSyncRemoteFilterLists() {
-        seeder.fetchAndSyncRemoteFilterLists()
-    }
-
-    /**
-     * Simple JSON parser for the filter_lists.json array.
-     */
-    internal fun parseRemoteFilterJson(json: String): List<app.pwhs.blockads.data.remote.models.FilterList> {
-        return seeder.parseFilterJson(json)
-    }
-
-    // ────────────────────────────────────────────────────────────────────
-    // Filter Loading & Download
-    // ────────────────────────────────────────────────────────────────────
-
-    /**
-     * Load all enabled filter lists using FilterDownloadManager.
-     * Downloads pre-compiled .bloom/.trie files and collects paths as CSV strings for the Go engine.
-     */
     suspend fun loadAllEnabledFilters(): Result<Int> = withContext(Dispatchers.IO) {
         loadMutex.withLock {
             try {
+                invalidateLegacyFilterCacheIfNeeded()
                 val enabledLists = filterListDao.getEnabled()
                 if (enabledLists.isEmpty()) {
                     adTriePaths = ""
                     securityTriePaths = ""
                     adBloomPaths = ""
                     securityBloomPaths = ""
+                    ipBlocklistPaths = ""
+                    lastCompiledSignature = ""
                     File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css").delete()
+                    File(context.filesDir, "$CACHE_DIR/cosmetic_engine_merged.css").delete()
+                    File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt").delete()
+                    File(context.filesDir, "$CACHE_DIR/filter_modules.json").delete()
+                    File(context.filesDir, "$CACHE_DIR/$COMPILED_SIGNATURE_FILE").delete()
                     _domainCountFlow.value = 0
                     return@withContext Result.success(0)
                 }
@@ -203,6 +303,7 @@ class FilterListRepository(
                 val secTrieSb = StringBuilder()
                 val adBloomSb = StringBuilder()
                 val secBloomSb = StringBuilder()
+                val ipsSb = StringBuilder()
                 var totalCount = 0
 
                 for (filter in enabledLists) {
@@ -220,6 +321,7 @@ class FilterListRepository(
                             paths.triePath?.let { adTrieSb.append(it).append(",") }
                             paths.bloomPath?.let { adBloomSb.append(it).append(",") }
                         }
+                        paths.ipsPath?.let { ipsSb.append(it).append("\n") }
                         // Update per-filter domainCount so UI shows the correct value
                         if (filter.domainCount != filter.ruleCount) {
                             filterListDao.updateStats(
@@ -238,9 +340,26 @@ class FilterListRepository(
                 securityTriePaths = secTrieSb.toString().trimEnd(',')
                 adBloomPaths = adBloomSb.toString().trimEnd(',')
                 securityBloomPaths = secBloomSb.toString().trimEnd(',')
+                ipBlocklistPaths = ipsSb.toString().trim()
 
-                compileCosmeticRules(enabledLists)
-                compileScriptletRules(enabledLists)
+                val signature = buildSidecarSignature(enabledLists)
+                if (isSidecarCacheValid(signature, enabledLists)) {
+                    lastCompiledSignature = signature
+                    Timber.d("Compiled filter sidecars up-to-date, skipping recompilation")
+                } else {
+                    compileCosmeticRules(enabledLists)
+                    compileScriptletRules(enabledLists)
+                    compileModuleRules(enabledLists)
+                    if (signature.isNotEmpty()) {
+                        val sigFile = File(context.filesDir, "$CACHE_DIR/$COMPILED_SIGNATURE_FILE")
+                        sigFile.parentFile?.mkdirs()
+                        sigFile.writeText(signature)
+                        lastCompiledSignature = signature
+                    } else {
+                        lastCompiledSignature = ""
+                        File(context.filesDir, "$CACHE_DIR/$COMPILED_SIGNATURE_FILE").delete()
+                    }
+                }
 
                 _domainCountFlow.value = totalCount
                 val elapsed = System.currentTimeMillis() - startTime
@@ -253,81 +372,250 @@ class FilterListRepository(
         }
     }
 
+    private fun buildSidecarSignature(enabledLists: List<FilterList>): String {
+        val sb = StringBuilder()
+        for (filter in enabledLists) {
+            if (filter.category == FilterList.CATEGORY_SECURITY) continue
+            val css = File(context.filesDir, "remote_filters/${filter.id}.css")
+            val scr = File(context.filesDir, "remote_filters/${filter.id}.scriptlets")
+            val mod = File(context.filesDir, "remote_filters/${filter.id}.modules.json")
+            sb.append(filter.id).append(':')
+                .append(if (css.exists()) "${css.length()}@${css.lastModified()}" else "0").append(':')
+                .append(if (scr.exists()) "${scr.length()}@${scr.lastModified()}" else "0").append(':')
+                .append(if (mod.exists()) "${mod.length()}@${mod.lastModified()}" else "0").append(';')
+        }
+        return sb.toString()
+    }
+
+    private fun isSidecarCacheValid(signature: String, enabledLists: List<FilterList>): Boolean {
+        if (signature.isEmpty()) return false
+        val sigFile = File(context.filesDir, "$CACHE_DIR/$COMPILED_SIGNATURE_FILE")
+        if (!sigFile.exists()) {
+            lastCompiledSignature = ""
+            return false
+        }
+        val cachedSig = lastCompiledSignature.ifEmpty {
+            runCatching { sigFile.readText() }.getOrDefault("")
+        }
+        if (cachedSig != signature) return false
+
+        val nonSecurity = enabledLists.filter { it.category != FilterList.CATEGORY_SECURITY }
+        val expectsCss = nonSecurity.any { filter ->
+            File(context.filesDir, "remote_filters/${filter.id}.css").let { it.exists() && it.length() > 0L }
+        }
+        if (expectsCss && !File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css").exists()) return false
+
+        val expectsScriptlets = nonSecurity.any { filter ->
+            File(context.filesDir, "remote_filters/${filter.id}.scriptlets").let { it.exists() && it.length() > 0L }
+        }
+        if (expectsScriptlets && !File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt").exists()) return false
+
+        return true
+    }
+
     private suspend fun compileScriptletRules(enabledLists: List<FilterList>) =
         withContext(Dispatchers.IO) {
+            val outFile = File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt")
+            val tmpFile = File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt.tmp")
             try {
                 val validLists = enabledLists.filter { it.category != FilterList.CATEGORY_SECURITY }
                 if (validLists.isEmpty()) {
-                    File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt").delete()
+                    outFile.delete()
+                    tmpFile.delete()
                     return@withContext
                 }
 
-                val sb = StringBuilder()
+                outFile.parentFile?.mkdirs()
                 var added = 0
-                for (filter in validLists) {
-                    if (filter.scriptletsUrl.isEmpty()) continue
-                    val f = File(context.filesDir, "remote_filters/${filter.id}.scriptlets")
-                    if (f.exists() && f.length() > 0) {
-                        sb.append(f.readText())
-                        if (!sb.endsWith("\n")) sb.append("\n")
-                        added++
+                tmpFile.bufferedWriter().use { writer ->
+                    for (filter in validLists) {
+                        val f = File(context.filesDir, "remote_filters/${filter.id}.scriptlets")
+                        if (f.exists() && f.length() > 0) {
+                            f.forEachLine { line ->
+                                writer.write(line)
+                                writer.write("\n")
+                            }
+                            added++
+                        }
                     }
                 }
 
-                val outFile = File(context.filesDir, "$CACHE_DIR/scriptlets_combined.txt")
                 if (added > 0) {
-                    outFile.parentFile?.mkdirs()
-                    outFile.writeText(sb.toString())
-                    Timber.d("Wrote scriptlets ($added lists, ${sb.length} bytes)")
+                    replaceFileAtomically(tmpFile, outFile)
+                    Timber.d("Wrote scriptlets ($added lists, ${outFile.length()} bytes)")
                 } else {
+                    tmpFile.delete()
                     outFile.delete()
                 }
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to compile scriptlet rules")
+            } catch (t: Throwable) {
+                tmpFile.delete()
+                Timber.e(t, "Failed to compile scriptlet rules")
             }
         }
 
     private suspend fun compileCosmeticRules(enabledLists: List<FilterList>) =
         withContext(Dispatchers.IO) {
+            val finalCssFile = File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css")
+            val tmpCssFile = File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css.tmp")
             try {
                 val validLists = enabledLists.filter { it.category != FilterList.CATEGORY_SECURITY }
-                if (validLists.isEmpty()) return@withContext
+                if (validLists.isEmpty()) {
+                    finalCssFile.delete()
+                    tmpCssFile.delete()
+                    return@withContext
+                }
 
-                val cssBuilder = StringBuilder()
+                finalCssFile.parentFile?.mkdirs()
                 var rulesAdded = 0
-
-                for (filter in validLists) {
-                    if (filter.cssUrl.isEmpty()) continue
-                    val cssFile = File(context.filesDir, "remote_filters/${filter.id}.css")
-                    if (cssFile.exists() && cssFile.length() > 0) {
-                        val cssSnippet = downloadManager.getInjectableCss(cssFile)
-                        if (cssSnippet.isNotEmpty()) {
-                            cssBuilder.append(cssSnippet)
-                            rulesAdded++
+                tmpCssFile.bufferedWriter().use { writer ->
+                    for (filter in validLists) {
+                        val cssFile = File(context.filesDir, "remote_filters/${filter.id}.css")
+                        if (cssFile.exists() && cssFile.length() > 0) {
+                            val linesWritten = FilterDownloadManager.writeInjectableCss(cssFile, writer)
+                            if (linesWritten > 0) {
+                                rulesAdded++
+                            }
                         }
                     }
                 }
 
                 if (rulesAdded > 0) {
-                    val finalCssFile = File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css")
-                    finalCssFile.parentFile?.mkdirs()
-                    finalCssFile.writeText(cssBuilder.toString())
-                    Timber.d("Wrote cosmetic CSS (${cssBuilder.length} bytes)")
+                    replaceFileAtomically(tmpCssFile, finalCssFile)
+                    Timber.d("Wrote cosmetic CSS (${finalCssFile.length()} bytes)")
                 } else {
-                    File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css").delete()
+                    tmpCssFile.delete()
+                    finalCssFile.delete()
                 }
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to compile cosmetic rules")
+            } catch (t: Throwable) {
+                tmpCssFile.delete()
+                Timber.e(t, "Failed to compile cosmetic rules")
             }
         }
 
-    suspend fun forceUpdateAllEnabledFilters(): Result<Int> = withContext(Dispatchers.IO) {
+    private suspend fun compileModuleRules(enabledLists: List<FilterList>) =
+        withContext(Dispatchers.IO) {
+            val outFile = File(context.filesDir, "$CACHE_DIR/filter_modules.json")
+            val tmpFile = File(context.filesDir, "$CACHE_DIR/filter_modules.json.tmp")
+            try {
+                val validLists = enabledLists.filter { it.category != FilterList.CATEGORY_SECURITY }
+                if (validLists.isEmpty()) {
+                    outFile.delete()
+                    tmpFile.delete()
+                    return@withContext
+                }
+
+                val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true }
+                class DomainAccumulator(
+                    val css: MutableSet<String> = linkedSetOf(),
+                    val cssExceptions: MutableSet<String> = linkedSetOf(),
+                    val injectCss: MutableSet<String> = linkedSetOf(),
+                    val blockPaths: MutableSet<String> = linkedSetOf(),
+                    val removeParams: MutableSet<String> = linkedSetOf()
+                )
+                val mergedDomains = mutableMapOf<String, DomainAccumulator>()
+                val mergedGlobalPaths = linkedSetOf<String>()
+                val mergedGlobalCssExceptions = linkedSetOf<String>()
+                val mergedGlobalInjectCss = linkedSetOf<String>()
+                val mergedGlobalRemoveParams = linkedSetOf<String>()
+
+                for (filter in validLists) {
+                    val modFile = File(context.filesDir, "remote_filters/${filter.id}.modules.json")
+                    if (!modFile.exists() || modFile.length() == 0L) continue
+                    val pkg = runCatching {
+                        json.decodeFromString<app.pwhs.blockads.data.models.ModuleRulesPackage>(modFile.readText())
+                    }.getOrNull() ?: continue
+
+                    // When a .css sidecar exists, domain##selector rules are already compiled into
+                    // cosmetic_rules.css and indexed per-host by Go's CosmeticStore.
+                    val hasCssSidecar = File(context.filesDir, "remote_filters/${filter.id}.css")
+                        .let { it.exists() && it.length() > 0L }
+
+                    pkg.globalBlockPaths.asSequence()
+                        .map { it.trim() }
+                        .filter { app.pwhs.blockads.utils.ModulePathSanitizer.isSafeGlobalBlockPath(it) }
+                        .forEach { mergedGlobalPaths.add(it) }
+                    mergedGlobalCssExceptions.addAll(pkg.globalCssExceptions)
+                    mergedGlobalInjectCss.addAll(pkg.globalInjectCss)
+                    mergedGlobalRemoveParams.addAll(pkg.globalRemoveParams)
+
+                    for ((domain, rules) in pkg.domains) {
+                        val effectiveCss = if (hasCssSidecar) emptyList() else rules.css
+                        if (effectiveCss.isEmpty() &&
+                            rules.cssExceptions.isEmpty() &&
+                            rules.injectCss.isEmpty() &&
+                            rules.blockPaths.isEmpty() &&
+                            rules.removeParams.isEmpty()
+                        ) continue
+                        val acc = mergedDomains.getOrPut(domain.lowercase()) { DomainAccumulator() }
+                        if (effectiveCss.isNotEmpty()) acc.css.addAll(effectiveCss)
+                        if (rules.cssExceptions.isNotEmpty()) acc.cssExceptions.addAll(rules.cssExceptions)
+                        if (rules.injectCss.isNotEmpty()) acc.injectCss.addAll(rules.injectCss)
+                        if (rules.blockPaths.isNotEmpty()) acc.blockPaths.addAll(rules.blockPaths)
+                        if (rules.removeParams.isNotEmpty()) acc.removeParams.addAll(rules.removeParams)
+                    }
+                }
+
+                val hasAnyRules = mergedDomains.isNotEmpty() ||
+                    mergedGlobalPaths.isNotEmpty() ||
+                    mergedGlobalCssExceptions.isNotEmpty() ||
+                    mergedGlobalInjectCss.isNotEmpty() ||
+                    mergedGlobalRemoveParams.isNotEmpty()
+
+                if (hasAnyRules) {
+                    val outPkg = app.pwhs.blockads.data.models.ModuleRulesPackage(
+                        name = "merged_filters",
+                        ruleCount = mergedDomains.size + mergedGlobalPaths.size + mergedGlobalRemoveParams.size,
+                        domains = mergedDomains.mapValues { (_, acc) ->
+                            app.pwhs.blockads.data.models.DomainModuleRules(
+                                css = acc.css.toList(),
+                                cssExceptions = acc.cssExceptions.toList(),
+                                injectCss = acc.injectCss.toList(),
+                                blockPaths = acc.blockPaths.toList(),
+                                removeParams = acc.removeParams.toList()
+                            )
+                        },
+                        globalCssExceptions = mergedGlobalCssExceptions.toList(),
+                        globalInjectCss = mergedGlobalInjectCss.toList(),
+                        globalBlockPaths = mergedGlobalPaths.toList(),
+                        globalRemoveParams = mergedGlobalRemoveParams.toList()
+                    )
+                    outFile.parentFile?.mkdirs()
+                    tmpFile.writeText(
+                        json.encodeToString(app.pwhs.blockads.data.models.ModuleRulesPackage.serializer(), outPkg)
+                    )
+                    replaceFileAtomically(tmpFile, outFile)
+                    Timber.d("Wrote filter modules (${mergedDomains.size} domains, ${mergedGlobalPaths.size} global paths, ${mergedGlobalRemoveParams.size} global remove_params)")
+                } else {
+                    tmpFile.delete()
+                    outFile.delete()
+                }
+            } catch (t: Throwable) {
+                tmpFile.delete()
+                outFile.delete()
+                Timber.e(t, "Failed to compile filter module rules")
+            }
+        }
+
+    private fun replaceFileAtomically(tmpFile: File, targetFile: File) {
+        if (!tmpFile.renameTo(targetFile)) {
+            tmpFile.copyTo(targetFile, overwrite = true)
+            tmpFile.delete()
+        }
+    }
+
+    suspend fun forceUpdateAllEnabledFilters(
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val startNs = System.nanoTime()
+        val tx = AnalyticsTracker.startTransaction("filter.update_all", "filter.sync")
         try {
             // Sync the latest metadata for all built-in filters to the DB
             fetchAndSyncRemoteFilterLists()
 
             // Fetch the enabled built-in filters (now with updated ruleCounts and URLs)
             val enabledBuiltIn = filterListDao.getEnabled().filter { it.isBuiltIn }
+            val total = enabledBuiltIn.size
+            var completed = 0
 
             var totalCount = 0
 
@@ -344,15 +632,39 @@ class FilterListRepository(
                 } else {
                     Timber.e("Failed to force update built-in filter: ${filter.name}")
                 }
+                completed++
+                onProgress?.invoke(completed, total)
             }
 
             // Reload into the Go engine
+            invalidateCompiledSidecarCache()
             loadAllEnabledFilters()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            tx?.status = SpanStatus.OK
+            tx?.finish()
+            AnalyticsTracker.trackUpdate(
+                AnalyticsTracker.UpdateComponent.FILTERS,
+                AnalyticsTracker.UpdateOutcome.UPDATED,
+                durationMs = elapsedMs,
+            )
             Result.success(totalCount)
         } catch (e: Exception) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            tx?.status = SpanStatus.INTERNAL_ERROR
+            tx?.finish()
+            AnalyticsTracker.trackUpdate(
+                AnalyticsTracker.UpdateComponent.FILTERS,
+                AnalyticsTracker.UpdateOutcome.FAILED,
+                durationMs = elapsedMs,
+            )
             Timber.e(e, "Failed to force update all enabled filters")
             Result.failure(e)
         }
+    }
+
+    private fun invalidateCompiledSidecarCache() {
+        lastCompiledSignature = ""
+        File(context.filesDir, "$CACHE_DIR/$COMPILED_SIGNATURE_FILE").delete()
     }
 
     suspend fun updateSingleFilter(filter: FilterList): Result<Int> = withContext(Dispatchers.IO) {
@@ -371,6 +683,7 @@ class FilterListRepository(
                         count = updatedFilter.ruleCount,
                         timestamp = System.currentTimeMillis()
                     )
+                    invalidateCompiledSidecarCache()
                     loadAllEnabledFilters()
                     Result.success(updatedFilter.ruleCount)
                 } else {
@@ -384,6 +697,7 @@ class FilterListRepository(
                         count = filter.ruleCount,
                         timestamp = System.currentTimeMillis()
                     )
+                    invalidateCompiledSidecarCache()
                     loadAllEnabledFilters()
                     Result.success(filter.ruleCount)
                 } else {

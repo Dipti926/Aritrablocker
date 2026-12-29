@@ -9,7 +9,7 @@
 package tunnel
 
 import (
-	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,8 +18,15 @@ import (
 	"sync/atomic"
 
 	"github.com/miekg/dns"
+	"github.com/nqmgaming/blockads-tunnel/internal/mitm"
 	"github.com/nqmgaming/blockads-tunnel/internal/proxy"
+	"github.com/nqmgaming/blockads-tunnel/internal/tailscale"
 )
+
+// MitmLogCallback receives uBlock-style HTTP request and scriptlet debug events from MITM mode.
+type MitmLogCallback interface {
+	OnMitmHttpEvent(action string, rule string, method string, resourceType string, initiator string, url string, detail string)
+}
 
 // LogCallback is the interface for receiving DNS query events in Kotlin.
 // gomobile will generate the corresponding Java/Kotlin interface.
@@ -40,6 +47,12 @@ type DomainChecker interface {
 	// HasCustomRule checks if a domain matches a custom allow or block rule.
 	// Returns 1 for block override, 0 for allow override, -1 for no override.
 	HasCustomRule(domain string) int
+}
+
+// AppDomainChecker checks per-app custom allow or block domain rules.
+// Returns 1 to block the domain for appName, 0 to allow, or -1 if no per-app rule applies.
+type AppDomainChecker interface {
+	CheckAppRule(domain string, appName string) int
 }
 
 // FirewallChecker checks if a DNS query from a specific app should be blocked.
@@ -85,20 +98,15 @@ type Engine struct {
 	responseType    ResponseType
 	logCallback     LogCallback
 	resolver        *Resolver
-	safeSearch      *SafeSearch
-	domainChecker   DomainChecker
-	firewallChecker FirewallChecker
-	appResolver     AppResolver
-	appUidResolver  AppUidResolver
+	safeSearch       *SafeSearch
+	domainChecker    DomainChecker
+	appDomainChecker AppDomainChecker
+	firewallChecker  FirewallChecker
+	appResolver               AppResolver
+	appUidResolver            AppUidResolver
+	foregroundDelegateChecker ForegroundDelegateChecker
 
-	adTries    []*MmapTrie
-	adTrieIDs  []string
-	secTries   []*MmapTrie
-	secTrieIDs []string
-
-	// Bloom filters for fast pre-filtering (skip trie if definitely clean)
-	adBlooms  []*BloomFilter
-	secBlooms []*BloomFilter
+	filters *filterSnapshot
 
 	mu         sync.Mutex
 	running    bool
@@ -118,9 +126,10 @@ type Engine struct {
 	// path reads it without holding e.mu — racing with Stop would be a
 	// data race otherwise. The pipe's own Close is panic-free so a
 	// stale pointer read + Push is safe (silently drops).
-	tcpStack     *TcpIpStack
-	tcpStackPipe atomic.Pointer[packetPipe]
-	useTcpStack  atomic.Bool
+	tcpStack        *TcpIpStack
+	tcpStackPipe    atomic.Pointer[packetPipe]
+	useTcpStack     atomic.Bool
+	firewallEnabled atomic.Bool
 
 	// connLogEnabled mirrors the app's "record logs" preference. Connection
 	// logging resolves the owning app per flow, which costs two binder round
@@ -152,6 +161,14 @@ type Engine struct {
 	rulesetMatcher   atomic.Pointer[RulesetMatcher]
 	activeRulesetCfg atomic.Pointer[RulesetConfig]
 
+	// Compiled IP/CIDR blocklist from `.ips` filter sidecars
+	ipBlocklist atomic.Pointer[ipBlocklist]
+
+	// SNI Proxy routing rules (per-app / per-SNI TCP 443 redirect)
+	sniProxyRules   atomic.Pointer[[]compiledSniProxyRule]
+	sniProxyFlowsMu sync.Mutex
+	sniProxyFlows   map[*activeSniFlow]struct{}
+
 	// GeoIP database
 	geoIPDB atomic.Pointer[GeoIPDatabase]
 
@@ -161,11 +178,24 @@ type Engine struct {
 	// Outbound proxy client (Shadowsocks, Trojan, VLESS)
 	proxyClient atomic.Pointer[proxy.Client]
 
+	// Tailscale manager (lightweight integration)
+	tsManager                 atomic.Pointer[tailscale.Manager]
+	taildropReceiver          TaildropReceiver
+	taildropDir               string
+	advertiseExitNode         bool
+	blockAdsTailscaleDisabled atomic.Bool
+
 	// preferredIPType controls whether IPv4 or IPv6 DNS records are preferred:
 	// "auto" (default): dual stack, allow both A and AAAA queries.
 	// "ipv4": IPv4 preferred/only; suppress AAAA queries.
 	// "ipv6": IPv6 preferred/only; suppress A queries.
 	preferredIPType atomic.Pointer[string]
+
+	// WireGuard in-tunnel DNS client & AAAA suppression state (when dual-stack
+	// server drops IPv6 while IPv4 is healthy).
+	wgDnsClient     atomic.Pointer[wgTunnelDNSClient]
+	wgSuppressAAAA  atomic.Bool
+	useWireGuardDNS atomic.Bool
 
 	// UID resolver — supplied by Kotlin. When nil, flow-level UID lookup
 	// falls back to UIDUnknown. Stored on the engine so both the stack
@@ -183,10 +213,36 @@ type Engine struct {
 	fullTunnelDone chan struct{}
 
 	// Standalone Servers
-	standaloneUdp  *dns.Server
-	standaloneTcp  *dns.Server
-	standaloneUdp6 *dns.Server
-	standaloneTcp6 *dns.Server
+	standaloneUdp          *dns.Server
+	standaloneTcp          *dns.Server
+	standaloneUdp6         *dns.Server
+	standaloneTcp6         *dns.Server
+	standaloneBypassUdp    *dns.Server
+	standaloneBypassTcp    *dns.Server
+	standaloneUidUdp       *net.UDPConn
+	standaloneUidTcp       net.Listener
+
+	// Live per-app whitelisted UIDs for Root Proxy mode (hot-reloaded without restart)
+	wlMu            sync.RWMutex
+	whitelistedUIDs map[uint32]struct{}
+
+	// Optional session secret authenticating loopback UID-tagged DNS frames ("BDU2")
+	uidTokenMu sync.RWMutex
+	uidToken   []byte
+
+	// Active UID TCP connections closed promptly on Stop() or restart
+	uidConnsMu sync.Mutex
+	uidConns   map[net.Conn]struct{}
+
+	standaloneMitmListener  net.Listener
+	standaloneMitmListener6 net.Listener
+	standaloneMitmDone      chan struct{}
+
+	standaloneProxyListener  net.Listener
+	standaloneProxyListener6 net.Listener
+	standaloneProxyDone      chan struct{}
+	standaloneUDPProxyConn   *net.UDPConn
+	standaloneUDPProxyDone   chan struct{}
 
 	// Stats
 	totalQueries   atomic.Int64
@@ -228,43 +284,42 @@ func (e *Engine) SetDomainChecker(checker DomainChecker) {
 	e.domainChecker = checker
 }
 
+// SetAppDomainChecker sets the Kotlin-side per-app domain rule checker.
+func (e *Engine) SetAppDomainChecker(checker AppDomainChecker) {
+	e.appDomainChecker = checker
+}
+
+func (e *Engine) acquireFilters() *filterSnapshot {
+	e.mu.Lock()
+	snap := e.filters
+	if snap != nil && !snap.acquire() {
+		snap = nil
+	}
+	e.mu.Unlock()
+	return snap
+}
+
+func (e *Engine) swapFilters(next *filterSnapshot) {
+	e.mu.Lock()
+	old := e.filters
+	e.filters = next
+	e.mu.Unlock()
+	if old != nil {
+		old.release()
+	}
+}
+
 // SetTries loads the native memory-mapped domain tries and bloom filters for blazing-fast lookups in Go.
 // It accepts the comma-separated absolute paths to the ad/security binary trie files and their corresponding bloom filter files.
 func (e *Engine) SetTries(adTriePathsCsv, secTriePathsCsv, adBloomPathsCsv, secBloomPathsCsv string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	// Close old tries
-	for _, t := range e.adTries {
-		if t != nil {
-			t.Close()
-		}
-	}
-	e.adTries = nil
-	e.adTrieIDs = nil
-
-	for _, t := range e.secTries {
-		if t != nil {
-			t.Close()
-		}
-	}
-	e.secTries = nil
-	e.secTrieIDs = nil
-
-	// Close old bloom filters
-	for _, bf := range e.adBlooms {
-		if bf != nil {
-			bf.Close()
-		}
-	}
-	e.adBlooms = nil
-
-	for _, bf := range e.secBlooms {
-		if bf != nil {
-			bf.Close()
-		}
-	}
-	e.secBlooms = nil
+	var (
+		adTries    []*MmapTrie
+		adTrieIDs  []string
+		secTries   []*MmapTrie
+		secTrieIDs []string
+		adBlooms   []*BloomFilter
+		secBlooms  []*BloomFilter
+	)
 
 	// Load ad tries
 	for _, path := range strings.Split(adTriePathsCsv, ",") {
@@ -276,9 +331,9 @@ func (e *Engine) SetTries(adTriePathsCsv, secTriePathsCsv, adBloomPathsCsv, secB
 		if err != nil {
 			logf("Failed to load Ad Trie from %s: %v", path, err)
 		} else {
-			e.adTries = append(e.adTries, t)
+			adTries = append(adTries, t)
 			id := strings.TrimSuffix(filepath.Base(path), ".trie")
-			e.adTrieIDs = append(e.adTrieIDs, id)
+			adTrieIDs = append(adTrieIDs, id)
 			logf("Loaded Ad Trie from Go native Mmap: %s", path)
 		}
 	}
@@ -293,9 +348,9 @@ func (e *Engine) SetTries(adTriePathsCsv, secTriePathsCsv, adBloomPathsCsv, secB
 		if err != nil {
 			logf("Failed to load Security Trie from %s: %v", path, err)
 		} else {
-			e.secTries = append(e.secTries, t)
+			secTries = append(secTries, t)
 			id := strings.TrimSuffix(filepath.Base(path), ".trie")
-			e.secTrieIDs = append(e.secTrieIDs, id)
+			secTrieIDs = append(secTrieIDs, id)
 			logf("Loaded Security Trie from Go native Mmap: %s", path)
 		}
 	}
@@ -310,7 +365,7 @@ func (e *Engine) SetTries(adTriePathsCsv, secTriePathsCsv, adBloomPathsCsv, secB
 		if err != nil {
 			logf("Failed to load Ad Bloom Filter from %s: %v", path, err)
 		} else {
-			e.adBlooms = append(e.adBlooms, bf)
+			adBlooms = append(adBlooms, bf)
 			logf("Loaded Ad Bloom Filter for fast pre-filtering: %s", path)
 		}
 	}
@@ -325,16 +380,26 @@ func (e *Engine) SetTries(adTriePathsCsv, secTriePathsCsv, adBloomPathsCsv, secB
 		if err != nil {
 			logf("Failed to load Security Bloom Filter from %s: %v", path, err)
 		} else {
-			e.secBlooms = append(e.secBlooms, bf)
+			secBlooms = append(secBlooms, bf)
 			logf("Loaded Security Bloom Filter for fast pre-filtering: %s", path)
 		}
 	}
+
+	e.swapFilters(newFilterSnapshot(adTries, adTrieIDs, secTries, secTrieIDs, adBlooms, secBlooms))
 }
 
 // SetFirewallChecker sets the Kotlin-side firewall checker.
-// This is called before Start() to enable per-app DNS blocking.
+// This is called before Start() to enable per-app DNS and flow blocking.
 func (e *Engine) SetFirewallChecker(checker FirewallChecker) {
 	e.firewallChecker = checker
+}
+
+// SetFirewallEnabled toggles per-flow L4 firewall checks in full-tunnel and WireGuard modes.
+// When false, TCP/UDP flows skip UID resolution entirely.
+func (e *Engine) SetFirewallEnabled(enabled bool) {
+	flowFirewallCache.Clear()
+	e.firewallEnabled.Store(enabled)
+	logf("SetFirewallEnabled: L4 firewall = %t", enabled)
 }
 
 // SetAppResolver sets the Kotlin-side app name resolver for logging who made the request.
@@ -351,6 +416,17 @@ func (e *Engine) SetAppUidResolver(resolver AppUidResolver) {
 // SetLogCallback sets the callback for DNS query events.
 func (e *Engine) SetLogCallback(cb LogCallback) {
 	e.logCallback = cb
+}
+
+// SetMitmLogCallback sets the callback for MITM HTTP and scriptlet debug events.
+func (e *Engine) SetMitmLogCallback(cb MitmLogCallback) {
+	if cb == nil {
+		mitm.SetDebugLogger(nil)
+		return
+	}
+	mitm.SetDebugLogger(func(ev mitm.MitmDebugEvent) {
+		cb.OnMitmHttpEvent(ev.Action, ev.Rule, ev.Method, ev.ResourceType, ev.Initiator, ev.URL, ev.Detail)
+	})
 }
 
 // SetConnLogEnabled mirrors the app's "record logs" preference into the
@@ -426,10 +502,9 @@ func (e *Engine) isDoHDomain(domain string) bool {
 	return false
 }
 
-// logf logs a message (will appear in Android logcat via stderr).
+// logf logs a message via Go's standard logger (captured by gomobile GoLog in Android logcat).
 func logf(format string, args ...interface{}) {
-	msg := fmt.Sprintf("[BlockAds/Go] "+format, args...)
-	fmt.Fprintln(os.Stderr, msg)
+	log.Printf("[BlockAds/Go] "+format, args...)
 }
 
 // ResolveHostForProtection resolves a hostname to an IP address.

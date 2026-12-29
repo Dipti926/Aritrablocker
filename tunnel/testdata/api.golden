@@ -1,5 +1,7 @@
 const ActionNone internal/safesearch.SafeSearchAction = 0
 const ActionRedirect internal/safesearch.SafeSearchAction = 1
+type AppDomainChecker interface
+	method AppDomainChecker.CheckAppRule(domain string, appName string) int
 type AppResolver interface
 	method AppResolver.ResolveApp(sourcePort int, sourceIP []byte, destIP []byte, destPort int) string
 type AppUidResolver interface
@@ -60,8 +62,10 @@ type DomainChecker interface
 	method DomainChecker.IsBlocked(domain string) bool
 type Engine struct
 	method Engine.AppendRemoteFilterRules(tag string, content string) (int, error)
+	method Engine.CancelTailscaleFileTransfer(transferID string) bool
 	method Engine.ClearQuanXConfig()
 	method Engine.ClearRulesetConfig()
+	method Engine.ConfigureTailscale(stateJSON string, controlURL string, authKey string) string
 	method Engine.DialProxy(targetIP net.IP, targetPort int) (net.Conn, bool, error)
 	method Engine.GetActiveProxyProtocol() string
 	method Engine.GetActiveProxyServerAddress() string
@@ -73,21 +77,31 @@ type Engine struct
 	method Engine.GetRulesetRemoteFiltersJSON() string
 	method Engine.GetShadowsocksConfig() string
 	method Engine.GetStats() string
+	method Engine.GetTailscaleRoutesJSON() string
+	method Engine.GetTailscaleState() string
+	method Engine.GetTailscaleStatus() string
 	method Engine.IsBlockWebRTC() bool
 	method Engine.IsConnLogEnabled() bool
 	method Engine.IsDoHBlockingEnabled() bool
 	method Engine.IsDomainBlocked(host string) bool
 	method Engine.IsMitmActive() bool
 	method Engine.IsRunning() bool
+	method Engine.IsTailscaleActive() bool
 	method Engine.IsUsingTcpStack() bool
 	method Engine.LogConnection(flow internal/mitm.FlowID, protocol int)
 	method Engine.LookupIP(host string) (net.IP, error)
 	method Engine.MatchQuanX(domain string, ip string) string
 	method Engine.MatchRuleset(domain string, ip string) string
+	method Engine.PingTailscalePeer(target string) string
 	method Engine.QuanXRuleCount() int
+	method Engine.ResetDNSConnections()
+	method Engine.ResolveIP(host string) ([]byte, error)
 	method Engine.RulesetRuleCount() int
+	method Engine.SendTailscaleFile(target string, fileName string, filePath string) error
+	method Engine.SendTailscaleFileWithProgress(transferID string, target string, fileName string, filePath string, cb TaildropSendProgressCallback) error
 	method Engine.ServeDNS(w github.com/miekg/dns.ResponseWriter, r *github.com/miekg/dns.Msg)
 	method Engine.SetAdPathPatterns(patternsCsv string)
+	method Engine.SetAppDomainChecker(checker AppDomainChecker)
 	method Engine.SetAppResolver(resolver AppResolver)
 	method Engine.SetAppUidResolver(resolver AppUidResolver)
 	method Engine.SetBlockResponseType(responseType string)
@@ -103,10 +117,14 @@ type Engine struct
 	method Engine.SetExtraPassthroughSuffixesFromFd(fd int, offset int64, length int64) error
 	method Engine.SetFilterHttp3(enabled bool)
 	method Engine.SetFirewallChecker(checker FirewallChecker)
+	method Engine.SetFirewallEnabled(enabled bool)
+	method Engine.SetForegroundDelegateChecker(checker ForegroundDelegateChecker)
 	method Engine.SetGeoIPDatabaseBytes(data []byte) error
 	method Engine.SetGeoIPDatabaseFromFd(fd int, offset int64, length int64) error
+	method Engine.SetIPBlocklistFromFiles(pathsNewlineSeparated string) error
 	method Engine.SetLogCallback(cb LogCallback)
 	method Engine.SetMitmAllowedUIDs(uidsCsv string)
+	method Engine.SetMitmLogCallback(cb MitmLogCallback)
 	method Engine.SetModulesConfig(jsonStr string) error
 	method Engine.SetODoHRelay(relayURL string)
 	method Engine.SetOutboundAdapter(adapter OutboundAdapter)
@@ -120,20 +138,43 @@ type Engine struct
 	method Engine.SetScriptletRulesFromFile(filePath string) error
 	method Engine.SetScriptletsRuntime(js string)
 	method Engine.SetShadowsocksConfig(configJSON string) error
+	method Engine.SetSniProxyRules(rulesJSON string)
 	method Engine.SetSplitDNSZones(zones string)
+	method Engine.SetStandaloneUIDToken(tokenHex string)
+	method Engine.SetTailscaleAdBlockEnabled(enabled bool)
+	method Engine.SetTailscaleAdvertiseExitNode(enabled bool)
+	method Engine.SetTailscaleExitNode(nodeID int64)
+	method Engine.SetTailscaleTaildropDir(dir string)
+	method Engine.SetTailscaleTaildropReceiver(receiver TaildropReceiver)
 	method Engine.SetTries(adTriePathsCsv string, secTriePathsCsv string, adBloomPathsCsv string, secBloomPathsCsv string)
 	method Engine.SetUIDResolver(r UIDResolver)
 	method Engine.SetUseTcpStack(enabled bool)
+	method Engine.SetUseWireGuardDNS(enabled bool)
+	method Engine.SetWhitelistedUIDs(uidsCsv string)
 	method Engine.SetYouTubeRestricted(enabled bool)
 	method Engine.Start(fd int, protector SocketProtector, wgConfigJSON string)
 	method Engine.StartFull(fd int, protector SocketProtector)
 	method Engine.StartStackMitm(certDir string) string
 	method Engine.StartStandalone(port int) error
+	method Engine.StartStandaloneBypass(port int) error
+	method Engine.StartStandaloneUDPProxy(port int) error
+	method Engine.StartStandaloneWithUID(port int) error
+	method Engine.StartTailscaleAuth(hostname string) string
+	method Engine.StartTailscaleSession(hostname string) error
+	method Engine.StartTransparentMitm(port int) error
+	method Engine.StartTransparentProxy(port int) error
 	method Engine.Stop()
 	method Engine.StopStackMitm()
+	method Engine.StopStandaloneUDPProxy()
+	method Engine.StopTailscale()
+	method Engine.StopTransparentMitm()
+	method Engine.StopTransparentProxy()
 	method Engine.TestProxyDelay(protocol string, configJSON string, timeoutMs int) (int64, error)
+	method Engine.TestWireGuardDelay(configJSON string, timeoutMs int) (int64, error)
 type FirewallChecker interface
 	method FirewallChecker.ShouldBlock(appName string) bool
+type ForegroundDelegateChecker interface
+	method ForegroundDelegateChecker.CheckDelegateBypass(uid int) string
 type GeoIPDatabase = internal/geoip.Database
 	method GeoIPDatabase.Lookup(ip net.IP) string
 	method GeoIPDatabase.RecordCount() int
@@ -144,6 +185,7 @@ type LogCallback interface
 	method LogCallback.OnDNSQuery(domain string, blocked bool, queryType int, responseTimeMs int64, appName string, resolvedIP string, blockedBy string)
 type MitmFilter = internal/mitm.MitmFilter
 	method MitmFilter.BlacklistDomain(host string)
+	method MitmFilter.FirstAllowedUID() int
 	method MitmFilter.GetBlacklistCount() int
 	method MitmFilter.HasAllowedUIDs() bool
 	method MitmFilter.IsAdPathBlocked(urlPath string) bool
@@ -153,6 +195,8 @@ type MitmFilter = internal/mitm.MitmFilter
 	method MitmFilter.SetAdPathPatterns(patterns []string)
 	method MitmFilter.SetAllowedUIDs(uids []int)
 	method MitmFilter.SetExtraPassthroughSuffixes(suffixes []string)
+type MitmLogCallback interface
+	method MitmLogCallback.OnMitmHttpEvent(action string, rule string, method string, resourceType string, initiator string, url string, detail string)
 type MmapTrie = internal/trie.MmapTrie
 	method MmapTrie.Close()
 	method MmapTrie.ContainsOrParent(domain string) bool
@@ -167,7 +211,9 @@ var NewResolver func(protectFn func(fd int) bool) *internal/dns.Resolver
 func NewRouter() *Router
 var NewSafeSearch func() *internal/safesearch.SafeSearch
 func NewTcpIpStack() *TcpIpStack
-var NewWgOutbound func(tunDev github.com/amnezia-vpn/amneziawg-go/tun.Device, ipcConfig string, protectFn func(fd int) bool) (*internal/wireguard.WgOutbound, error)
+func NewTproxyDns6() *TproxyDns6
+func NewTproxyUdpRelay() *TproxyUdpRelay
+var NewWgOutbound func(tunDev github.com/amnezia-vpn/amneziawg-go/v3/tun.Device, ipcConfig string, protectFn func(fd int) bool) (*internal/wireguard.WgOutbound, error)
 type OutboundAdapter interface
 	method OutboundAdapter.HandlePacket(packet []byte, length int)
 	method OutboundAdapter.Name() string
@@ -221,9 +267,11 @@ func ResolveHostForProtection(hostname string) string
 type Resolver = internal/dns.Resolver
 	method Resolver.Configure(protocol internal/dns.DNSProtocol, primary string, fallback string, dohURL string)
 	method Resolver.MatchesSplitZone(domain string) bool
+	method Resolver.ResetConnections()
 	method Resolver.Resolve(rawQuery []byte) ([]byte, error)
 	method Resolver.ResolveARecord(domain string, dnsServer string) (net.IP, error)
 	method Resolver.SetODoHRelay(relayURL string)
+	method Resolver.SetProxyDialer(fn internal/dns.ProxyDialFunc)
 	method Resolver.SetSplitDNS(dnsServer string, zones []string)
 	method Resolver.Shutdown()
 	method Resolver.SplitDNS() string
@@ -274,8 +322,10 @@ type ScriptletRule = internal/scriptlet.Rule
 	field ScriptletRule.Domains []string
 	field ScriptletRule.Name string
 	field ScriptletRule.Args []string
+	field ScriptletRule.IsException bool
 var ServeLocalAsset func(req *net/http.Request) *net/http.Response
 var SetCosmeticCSS func(css string)
+func SetCrashOutput(path string) error
 func SetModulesConfigJSON(jsonStr string) error
 var SetRuleManifestJSON func(jsonStr string) error
 var SetScriptletStore func(s *internal/scriptlet.Store)
@@ -302,6 +352,10 @@ type SocketProtector interface
 type Stats struct
 	field Stats.TotalQueries int64
 	field Stats.BlockedQueries int64
+type TaildropReceiver interface
+	method TaildropReceiver.OnFileReceived(fileName string, tempPath string, size int64) bool
+type TaildropSendProgressCallback interface
+	method TaildropSendProgressCallback.OnProgress(transferID string, bytesSent int64, totalBytes int64)
 type TcpFlowHandler = internal/mitm.TcpFlowHandler
 type TcpIpStack struct
 	method TcpIpStack.HandleTCP(conn github.com/xjasonlyu/tun2socks/v2/core/adapter.TCPConn)
@@ -316,6 +370,21 @@ type TcpIpStack struct
 	method TcpIpStack.UdpFlowCount() int64
 func TestProxyNodeDelay(protocol string, configJSON string, timeoutMs int) (int64, error)
 func TestProxyNodeDelayProtected(protocol string, configJSON string, timeoutMs int, protector SocketProtector) (int64, error)
+func TestWireGuardDelay(configJSON string, timeoutMs int) (int64, error)
+func TestWireGuardDelayProtected(configJSON string, timeoutMs int, protector SocketProtector) (int64, error)
+type TproxyDns6 struct
+	method TproxyDns6.IsRunning() bool
+	method TproxyDns6.SetUIDToken(tokenHex string)
+	method TproxyDns6.SetWhitelistUIDs(uidsCsv string)
+	method TproxyDns6.Start(listenPort int, forwardAddr string) error
+	method TproxyDns6.StartDual(listenPort int, forwardAddr string, bypassAddr string, enableIpv4 bool) error
+	method TproxyDns6.StartDualWithUID(listenPort int, uidForwardAddr string, enableIpv4 bool) error
+	method TproxyDns6.Stop()
+type TproxyUdpRelay struct
+	method TproxyUdpRelay.IsRunning() bool
+	method TproxyUdpRelay.SetWhitelistUIDs(uidsCsv string)
+	method TproxyUdpRelay.StartDual(listenPort int, forwardAddr string, enableIpv4 bool) error
+	method TproxyUdpRelay.Stop()
 type UIDResolver interface
 	method UIDResolver.ResolveUID(protocol int, localIP string, localPort int, remoteIP string, remotePort int) int
 const UIDUnknown untyped int = -1
@@ -339,6 +408,20 @@ type WgInterface = internal/wireguard.WgInterface
 	field WgInterface.H2 *int64
 	field WgInterface.H3 *int64
 	field WgInterface.H4 *int64
+	field WgInterface.HeaderProtectionKey *string
+	field WgInterface.RandomTrailers *bool
+	field WgInterface.DisableCookies *bool
+	field WgInterface.ContentPaddingAddition *string
+	field WgInterface.RekeyAfterTime *string
+	field WgInterface.RekeyTimeout *string
+	field WgInterface.RejectAfterTime *string
+	field WgInterface.KeepaliveTimeout *string
+	field WgInterface.MaxHandshakeAttempts *string
+	field WgInterface.I1 *string
+	field WgInterface.I2 *string
+	field WgInterface.I3 *string
+	field WgInterface.I4 *string
+	field WgInterface.I5 *string
 type WgOutbound = internal/wireguard.WgOutbound
 	method WgOutbound.HandlePacket(packet []byte, length int)
 	method WgOutbound.IsRunning() bool

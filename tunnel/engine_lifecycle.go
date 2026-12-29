@@ -32,9 +32,14 @@ func (e *Engine) Start(fd int, protector SocketProtector, wgConfigJSON string) {
 	if client := e.ssClient.Load(); client != nil {
 		client.SetProtectFn(protectFn)
 	}
+	if mgr := e.tsManager.Load(); mgr != nil {
+		mgr.SetProtectFn(protectFn)
+		_ = mgr.StartSession("blockads-android")
+	}
 	e.resolver = NewResolver(protectFn)
 	e.resolver.Configure(ParseProtocol(e.protocol), e.primaryDNS, e.fallbackDNS, e.dohURL)
 	e.resolver.SetODoHRelay(e.odohRelayURL)
+	e.resolver.SetProxyDialer(e.DialProxy)
 	e.mu.Unlock()
 
 	dupFd, err := syscall.Dup(fd)
@@ -99,26 +104,51 @@ func (e *Engine) startWireGuard(tunFile *os.File, wgConfigJSON string) error {
 	if err != nil {
 		return fmt.Errorf("IPC config build: %w", err)
 	}
-	wgAdapter, err := NewWgOutbound(newChannelTUN(tunFile), ipcConfig, e.protectFn)
+	chTun := newChannelTUN(tunFile)
+	wgAdapter, err := NewWgOutbound(chTun, ipcConfig, e.protectFn)
 	if err != nil {
 		return fmt.Errorf("adapter create: %w", err)
 	}
+
+	var wgDNS *wgTunnelDNSClient
+	if len(wgCfg.Interface.DNS) > 0 {
+		wgDNS = newWgTunnelDNSClient(chTun.Inject, wgCfg.Interface.Address, wgCfg.Interface.DNS)
+		if wgDNS != nil {
+			chTun.SetInboundInterceptor(wgDNS.HandleInbound)
+			if prev := e.wgDnsClient.Swap(wgDNS); prev != nil {
+				prev.Close()
+			}
+			logf("WireGuard in-tunnel DNS client configured: servers=%v", wgCfg.Interface.DNS)
+		}
+		if e.splitZones != "" {
+			if splitSrv := firstIPv4DNS(wgCfg.Interface.DNS); splitSrv != "" {
+				e.applySplitDNS(splitSrv)
+			}
+		}
+	}
+
 	if err := wgAdapter.Start(); err != nil {
+		if prev := e.wgDnsClient.Swap(nil); prev != nil {
+			prev.Close()
+		}
 		wgAdapter.Stop()
 		return fmt.Errorf("adapter start: %w", err)
 	}
 	e.router.SetAdapter(wgAdapter)
+	e.wgSuppressAAAA.Store(false)
+	e.startWireGuardIPv6Probe(wgDNS)
 	logf("WireGuard adapter fully initialized and active")
-
-	if len(wgCfg.Interface.DNS) > 0 && e.splitZones != "" {
-		e.applySplitDNS(wgCfg.Interface.DNS[0])
-	}
 	return nil
 }
 
 // endSession marks the engine stopped and closes tunFile, unless Stop() has
 // already torn this session down (and a new Start may own the engine).
 func (e *Engine) endSession(tunFile *os.File) {
+	if dc := e.wgDnsClient.Swap(nil); dc != nil {
+		dc.Close()
+	}
+	e.wgSuppressAAAA.Store(false)
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if tunFile == nil || e.tunFile != tunFile {
@@ -131,6 +161,11 @@ func (e *Engine) endSession(tunFile *os.File) {
 
 // Stop stops the engine and cleans up all running resources.
 func (e *Engine) Stop() {
+	if dc := e.wgDnsClient.Swap(nil); dc != nil {
+		dc.Close()
+	}
+	e.wgSuppressAAAA.Store(false)
+
 	e.mu.Lock()
 
 	e.running = false
@@ -150,6 +185,10 @@ func (e *Engine) Stop() {
 	fullDone := e.fullTunnelDone
 	e.fullTunnelDone = nil
 
+	if ts := e.tsManager.Swap(nil); ts != nil {
+		ts.Stop()
+	}
+
 	if e.tunFile != nil {
 		e.tunFile.Close()
 		e.tunFile = nil
@@ -159,36 +198,11 @@ func (e *Engine) Stop() {
 	e.resolver = nil
 
 	e.safeSearch.ClearCache()
+	mitmQuerySeen.Clear()
+	flowFirewallCache.Clear()
 
-	for _, t := range e.adTries {
-		if t != nil {
-			t.Close()
-		}
-	}
-	e.adTries = nil
-	e.adTrieIDs = nil
-
-	for _, t := range e.secTries {
-		if t != nil {
-			t.Close()
-		}
-	}
-	e.secTries = nil
-	e.secTrieIDs = nil
-
-	for _, bf := range e.adBlooms {
-		if bf != nil {
-			bf.Close()
-		}
-	}
-	e.adBlooms = nil
-
-	for _, bf := range e.secBlooms {
-		if bf != nil {
-			bf.Close()
-		}
-	}
-	e.secBlooms = nil
+	oldFilters := e.filters
+	e.filters = nil
 
 	oldUdp := e.standaloneUdp
 	e.standaloneUdp = nil
@@ -202,7 +216,23 @@ func (e *Engine) Stop() {
 	oldTcp6 := e.standaloneTcp6
 	e.standaloneTcp6 = nil
 
+	oldBypassUdp := e.standaloneBypassUdp
+	e.standaloneBypassUdp = nil
+
+	oldBypassTcp := e.standaloneBypassTcp
+	e.standaloneBypassTcp = nil
+
+	oldUidUdp := e.standaloneUidUdp
+	e.standaloneUidUdp = nil
+
+	oldUidTcp := e.standaloneUidTcp
+	e.standaloneUidTcp = nil
+
 	e.mu.Unlock()
+
+	if oldFilters != nil {
+		oldFilters.release()
+	}
 
 	if oldUdp != nil {
 		oldUdp.Shutdown()
@@ -216,6 +246,19 @@ func (e *Engine) Stop() {
 	if oldTcp6 != nil {
 		oldTcp6.Shutdown()
 	}
+	if oldBypassUdp != nil {
+		oldBypassUdp.Shutdown()
+	}
+	if oldBypassTcp != nil {
+		oldBypassTcp.Shutdown()
+	}
+	if oldUidUdp != nil {
+		_ = oldUidUdp.Close()
+	}
+	if oldUidTcp != nil {
+		_ = oldUidTcp.Close()
+	}
+	e.closeUidConns()
 	if oldResolver != nil {
 		oldResolver.Shutdown()
 	}
@@ -228,6 +271,10 @@ func (e *Engine) Stop() {
 	if stack != nil {
 		stack.Stop()
 	}
+	e.StopTransparentMitm()
+	e.StopTransparentProxy()
+	e.StopStandaloneUDPProxy()
+	e.StopTailscale()
 }
 
 // IsRunning returns whether the engine is currently running.

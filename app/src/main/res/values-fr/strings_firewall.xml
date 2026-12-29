@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="firewall_prompt_toggle_title">Demander lors de la connexion</string>
+    <string name="firewall_prompt_toggle_desc">Demander avant d\'autoriser l\'accès réseau aux applications sans règle</string>
+    <string name="firewall_prompt_channel_name">Demandes du pare-feu</string>
+    <string name="firewall_prompt_channel_desc">Demande si une application peut accéder à Internet</string>
+    <string name="firewall_prompt_notification_title">%1$s souhaite accéder à Internet</string>
+    <string name="firewall_prompt_notification_text">%1$s est bloquée jusqu\'à votre décision</string>
+    <string name="firewall_prompt_action_allow">Autoriser</string>
+    <string name="firewall_prompt_action_block">Bloquer</string>
+    <string name="firewall_prompt_dialog_title">%1$s souhaite accéder à Internet</string>
+    <string name="firewall_prompt_dialog_message">L\'accès réseau est suspendu pour cette application jusqu\'à votre choix.</string>
+    <string name="firewall_prompt_dialog_pending">%1$d autre(s) application(s) en attente</string>
+    <string name="firewall_prompt_always_allow">Toujours autoriser</string>
+    <string name="firewall_prompt_allow_once">Autoriser une fois</string>
+    <string name="firewall_prompt_dialog_multi_title">%1$d applications demandent l\'accès à Internet</string>
+    <string name="firewall_prompt_later">Plus tard</string>
+    <string name="firewall_prompt_pending_banner">%1$d application(s) en attente d\'autorisation</string>
+    <string name="firewall_prompt_reopen">Examiner</string>
+    <string name="firewall_settings_title">Paramètres du pare-feu</string>
+    <string name="firewall_settings_section_general">Général</string>
+    <string name="firewall_settings_section_behavior">Comportement par défaut</string>
+    <string name="firewall_settings_enable_desc">Contrôler l\'accès Internet par application en Wi-Fi et données mobiles</string>
+    <string name="firewall_block_roaming">Bloquer en itinérance</string>
+    <string name="firewall_network_roaming">Itinérance</string>
+    <string name="firewall_block_lan">Bloquer le réseau local (LAN)</string>
+    <string name="firewall_network_lan">LAN</string>
+    <string name="firewall_schedule_preset_everyday">Tous les jours</string>
+    <string name="firewall_schedule_preset_weekdays">Jours de semaine</string>
+    <string name="firewall_schedule_preset_weekends">Week-ends</string>
+    <string name="firewall_config_tab_general">Général</string>
+    <string name="firewall_block_new_apps_title">Bloquer les nouvelles apps par défaut</string>
+    <string name="firewall_block_new_apps_desc">Bloquer automatiquement l\'accès Internet des applications nouvellement installées</string>
+</resources>

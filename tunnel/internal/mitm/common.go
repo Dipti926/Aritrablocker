@@ -5,11 +5,10 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
-	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,7 +20,7 @@ import (
 const flowDialTimeout = 10 * time.Second
 
 func logf(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "[BlockAds/Go] "+format+"\n", args...)
+	log.Printf("[BlockAds/Go] "+format, args...)
 }
 
 func protectedControl(protectFn func(fd int) bool) func(network, address string, c syscall.RawConn) error {
@@ -132,11 +131,65 @@ type AdBlockChecker interface {
 
 type adBlockChecker = AdBlockChecker
 
+type webRtcBlocker interface {
+	IsBlockWebRTC() bool
+}
+
+// MitmEventLogger is an optional interface that AdBlockChecker implementations
+// can satisfy to report MITM-level requests, rule reasons, and whitelist bypasses.
+type MitmEventLogger interface {
+	CheckDomainBlock(host string) (blocked bool, reason string)
+	IsDomainWhitelisted(host string) bool
+	LogMitmQuery(flow FlowID, domain string, blocked bool, reason string, queryType int)
+}
+
+func checkDomainBlock(blocker AdBlockChecker, host string) (bool, string) {
+	if blocker == nil {
+		return false, ""
+	}
+	if logger, ok := blocker.(MitmEventLogger); ok {
+		return logger.CheckDomainBlock(host)
+	}
+	if blocker.IsDomainBlocked(host) {
+		return true, "blocklist"
+	}
+	return false, ""
+}
+
+func isDomainWhitelisted(blocker AdBlockChecker, host string) bool {
+	if blocker == nil {
+		return false
+	}
+	if logger, ok := blocker.(MitmEventLogger); ok {
+		return logger.IsDomainWhitelisted(host)
+	}
+	return false
+}
+
+func logMitmQuery(blocker AdBlockChecker, flow FlowID, domain string, blocked bool, reason string, queryType int) {
+	if blocker == nil || domain == "" {
+		return
+	}
+	if logger, ok := blocker.(MitmEventLogger); ok {
+		logger.LogMitmQuery(flow, domain, blocked, reason, queryType)
+	}
+}
+
 // requestAcceptsHTML returns true when the request's Accept header
 // explicitly includes text/html — i.e., the client is requesting an
 // HTML document, not a subresource. Used to decide when to strip
 // Accept-Encoding so responses arrive uncompressed for injection.
 func requestAcceptsHTML(req *http.Request) bool {
+	if req.Method == http.MethodHead || req.Method == http.MethodOptions {
+		return false
+	}
+	if req.Header.Get("Upgrade") != "" {
+		return false
+	}
+	dest := strings.ToLower(req.Header.Get("Sec-Fetch-Dest"))
+	if dest != "" && dest != "document" && dest != "iframe" && dest != "frame" {
+		return false
+	}
 	accept := strings.ToLower(req.Header.Get("Accept"))
 	if strings.Contains(accept, "text/html") {
 		return true
@@ -144,8 +197,11 @@ func requestAcceptsHTML(req *http.Request) bool {
 	if req.Header.Get("Upgrade-Insecure-Requests") == "1" {
 		return true
 	}
+	if strings.Contains(accept, "application/json") || strings.Contains(accept, "text/event-stream") {
+		return false
+	}
 	path := strings.ToLower(req.URL.Path)
-	return path == "" || path == "/" || strings.HasSuffix(path, ".html") || strings.HasSuffix(path, ".htm") || !strings.Contains(path, ".")
+	return path == "" || path == "/" || strings.HasSuffix(path, ".html") || strings.HasSuffix(path, ".htm") || (!strings.Contains(path, ".") && !strings.HasPrefix(path, "/api/"))
 }
 
 // wrapResponseForInjection prepares an HTML response for in-stream
@@ -159,6 +215,10 @@ func requestAcceptsHTML(req *http.Request) bool {
 // and injection is skipped — the page still renders correctly, just
 // without cosmetic filtering.
 func wrapResponseForInjection(resp *http.Response) {
+	if resp.StatusCode < 200 || resp.StatusCode == 204 || resp.StatusCode == 205 || resp.StatusCode == 304 ||
+		(resp.Request != nil && resp.Request.Method == http.MethodHead) || resp.Header.Get("Content-Length") == "0" {
+		return
+	}
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 
 	var bodyReader io.Reader
@@ -220,12 +280,13 @@ func isLoopbackOrInternal(hostname string) bool {
 	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || isPrivateIP(ip)
 }
 
-// isPrivateIP checks if an IP is in RFC 1918 private ranges.
+// isPrivateIP checks if an IP is in RFC 1918 private ranges or Tailscale CGNAT (100.64.0.0/10).
 func isPrivateIP(ip net.IP) bool {
 	privateRanges := []string{
 		"10.0.0.0/8",
 		"172.16.0.0/12",
 		"192.168.0.0/16",
+		"100.64.0.0/10",
 	}
 	for _, cidrStr := range privateRanges {
 		_, cidr, _ := net.ParseCIDR(cidrStr)

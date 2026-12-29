@@ -1,8 +1,10 @@
 package app.pwhs.blockads.ui.appmanagement.component
 
+import android.text.format.Formatter
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,15 +18,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import app.pwhs.blockads.ui.component.LiquidGlassSwitch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -41,8 +43,10 @@ import com.google.accompanist.drawablepainter.rememberDrawablePainter
 fun AppManagementItem(
     app: AppManagementData,
     onToggle: () -> Unit,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val backgroundColor by animateColorAsState(
         targetValue = if (app.isWhitelisted)
             MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
@@ -55,7 +59,9 @@ fun AppManagementItem(
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp),
+            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
         colors = CardDefaults.cardColors(containerColor = backgroundColor),
         shape = RoundedCornerShape(12.dp)
     ) {
@@ -104,6 +110,17 @@ fun AppManagementItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (app.totalBytes > 0L) {
+                    val rxStr = Formatter.formatShortFileSize(context, app.rxBytes)
+                    val txStr = Formatter.formatShortFileSize(context, app.txBytes)
+                    val totalStr = Formatter.formatShortFileSize(context, app.totalBytes)
+                    Text(
+                        text = "↓ $rxStr · ↑ $txStr · ∑ $totalStr",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
                 if (app.totalQueries > 0) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -131,14 +148,10 @@ fun AppManagementItem(
 
             // VPN routing toggle (ON = routed through VPN, OFF = excluded from VPN)
             val vpnToggleDescription = stringResource(R.string.app_management_vpn_toggle, app.label)
-            Switch(
+            LiquidGlassSwitch(
                 checked = !app.isWhitelisted,
                 onCheckedChange = { onToggle() },
                 modifier = Modifier.semantics { contentDescription = vpnToggleDescription },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = MaterialTheme.colorScheme.primary
-                )
             )
         }
     }

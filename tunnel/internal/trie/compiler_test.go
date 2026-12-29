@@ -72,6 +72,14 @@ func TestParseDomainLine(t *testing.T) {
 		{"||*.actor^", "actor"},
 		{"||*.africa^$denyallow=nation.africa", "africa"},
 
+		// Browser-only / risky modifiers must not become full-domain DNS blocks
+		{"||example.com^$popup", ""},
+		{"||example.com^$document", ""},
+		{"||example.com^$doc", ""},
+		{"||example.com^$empty", ""},
+		{"||example.com^$mp4", ""},
+		{"||cdn.example.com^$denyallow=app.example.com", ""},
+
 		// Comments and cosmetic rules
 		{"", ""},
 		{"# comment", ""},
@@ -83,6 +91,32 @@ func TestParseDomainLine(t *testing.T) {
 	for _, c := range cases {
 		if got := parseDomainLine(c.line); got != c.want {
 			t.Errorf("parseDomainLine(%q) = %q, want %q", c.line, got, c.want)
+		}
+	}
+}
+
+func TestParseNetworkPathRuleSafety(t *testing.T) {
+	cases := []struct {
+		line       string
+		wantDomain string
+		wantPath   string
+		wantOK     bool
+	}{
+		{"||ads.example.com/banner.js", "ads.example.com", "/banner.js", true},
+		{"||ads.example.com/banner.js$important", "ads.example.com", "/banner.js", true},
+		{"||ads.example.com/api$removeparam=utm_source", "", "", false},
+		{"||ads.example.com/page$csp=script-src", "", "", false},
+		{"||ads.example.com/lib.js$third-party", "", "", false},
+		{"||ads.example.com/tr/", "", "", false},
+		{"||ads.example.com/a/*/b.js", "", "", false},
+		{"/banner/", "", "", false},
+		{"/tr/", "", "", false},
+	}
+	for _, c := range cases {
+		dom, p, ok := parseNetworkPathRule(c.line)
+		if dom != c.wantDomain || p != c.wantPath || ok != c.wantOK {
+			t.Errorf("parseNetworkPathRule(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				c.line, dom, p, ok, c.wantDomain, c.wantPath, c.wantOK)
 		}
 	}
 }
@@ -189,4 +223,127 @@ func TestCompileFilterListErrors(t *testing.T) {
 	if _, err := CompileFilterList(ok, filepath.Join(dir, "t"), filepath.Join(dir, "nodir", "b")); err == nil {
 		t.Error("unwritable bloom path: expected error")
 	}
+}
+
+func TestCompileFilterListSidecarsAndCosmeticOnly(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "list.txt")
+	content := strings.Join([]string{
+		"||ads.example.com^",
+		"##.generic-banner",
+		"vnexpress.net##.top-ad",
+		"example.com##+js(set-constant, ads, false)",
+		"||service.hotstar.com^*/preroll?",
+		"/pagead.js$script",
+	}, "\n")
+	if err := os.WriteFile(in, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	triePath := filepath.Join(dir, "filter1.trie")
+	bloomPath := filepath.Join(dir, "filter1.bloom")
+	n, err := CompileFilterList(in, triePath, bloomPath)
+	if err != nil {
+		t.Fatalf("CompileFilterList failed: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 domain count, got %d", n)
+	}
+	cssBytes, err := os.ReadFile(filepath.Join(dir, "filter1.css"))
+	if err != nil || !strings.Contains(string(cssBytes), "vnexpress.net##.top-ad") || !strings.Contains(string(cssBytes), "##.generic-banner") {
+		t.Errorf("unexpected sidecar css: %q (err=%v)", string(cssBytes), err)
+	}
+	slBytes, err := os.ReadFile(filepath.Join(dir, "filter1.scriptlets"))
+	if err != nil || !strings.Contains(string(slBytes), "example.com##+js(set-constant, ads, false)") {
+		t.Errorf("unexpected sidecar scriptlets: %q (err=%v)", string(slBytes), err)
+	}
+	modBytes, err := os.ReadFile(filepath.Join(dir, "filter1.modules.json"))
+	if err != nil || !strings.Contains(string(modBytes), "/preroll?") || !strings.Contains(string(modBytes), "/pagead.js") {
+		t.Errorf("unexpected sidecar modules.json: %q (err=%v)", string(modBytes), err)
+	}
+}
+
+func TestCompileFilterList_FullTestSuiteParity(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "suite.txt")
+	content := strings.Join([]string{
+		"||doubleclick.net^",
+		"https://analytics.tiktok.com/i18n/pixel/events.js",
+		"||complier.pwhs.app/api/test-suite/ad-probe*",
+		"/api/test-suite/ads/banner.js$script",
+		"##.ba-test-exception-safe",
+		"complier.pwhs.app#@#.ba-test-exception-safe",
+		"complier.pwhs.app##.ba-test-style-ubo:style(opacity: 0.25 !important)",
+		"complier.pwhs.app#$#.ba-test-style-ag { opacity: 0.25 !important; }",
+		"*##+js(set-constant, __baTestUnbreakSafe, false)",
+		"complier.pwhs.app#@#+js(set-constant, __baTestUnbreakSafe, false)",
+		"$removeparam=ba_utm_test",
+		"$removeparam=ba_domain_param,domain=complier.pwhs.app|localhost",
+	}, "\n") + "\n"
+	if err := os.WriteFile(in, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	triePath := filepath.Join(dir, "suite.trie")
+	bloomPath := filepath.Join(dir, "suite.bloom")
+	if _, err := CompileFilterList(in, triePath, bloomPath); err != nil {
+		t.Fatalf("CompileFilterList failed: %v", err)
+	}
+
+	loadedTrie, err := LoadMmapTrie(triePath)
+	if err != nil {
+		t.Fatalf("LoadMmapTrie failed: %v", err)
+	}
+	defer loadedTrie.Close()
+	if !loadedTrie.ContainsOrParent("analytics.tiktok.com") {
+		t.Errorf("expected URL feed domain analytics.tiktok.com in trie")
+	}
+
+	cssStr := string(mustReadFile(t, filepath.Join(dir, "suite.css")))
+	for _, want := range []string{
+		"complier.pwhs.app#@#.ba-test-exception-safe",
+		"complier.pwhs.app#$#.ba-test-style-ag { opacity: 0.25 !important; }",
+		"complier.pwhs.app##.ba-test-style-ubo:style(opacity: 0.25 !important)",
+	} {
+		if !strings.Contains(cssStr, want) {
+			t.Errorf("missing %q in suite.css:\n%s", want, cssStr)
+		}
+	}
+
+	slStr := string(mustReadFile(t, filepath.Join(dir, "suite.scriptlets")))
+	if !strings.Contains(slStr, "complier.pwhs.app#@#+js(set-constant, __baTestUnbreakSafe, false)") {
+		t.Errorf("missing scriptlet exception in suite.scriptlets:\n%s", slStr)
+	}
+
+	modStr := string(mustReadFile(t, filepath.Join(dir, "suite.modules.json")))
+	for _, want := range []string{
+		`"css_exceptions":[".ba-test-exception-safe"]`,
+		`"inject_css":[".ba-test-style-ag { opacity: 0.25 !important; }"]`,
+		`"global_remove_params":["ba_utm_test"]`,
+		`"remove_params":["ba_domain_param"]`,
+		`"/api/test-suite/ads/banner.js"`,
+	} {
+		if !strings.Contains(modStr, want) {
+			t.Errorf("missing %q in suite.modules.json:\n%s", want, modStr)
+		}
+	}
+}
+
+func TestParseNetworkPathRule_RejectsBroadGlobalPaths(t *testing.T) {
+	for _, bad := range []string{"/api/*", "/api/", "/main.js", "/app.js", "/graphql", "/assets/*"} {
+		if dom, path, ok := parseNetworkPathRule(bad); ok {
+			t.Errorf("expected %q to be rejected, got domain=%q path=%q", bad, dom, path)
+		}
+	}
+	if dom, path, ok := parseNetworkPathRule("/api/test-suite/ads/banner.js$script"); !ok || dom != "*" || path != "/api/test-suite/ads/banner.js" {
+		t.Errorf("expected specific ad path to pass, got dom=%q path=%q ok=%v", dom, path, ok)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
 }

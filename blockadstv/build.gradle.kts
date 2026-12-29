@@ -1,25 +1,72 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
+    alias(libs.plugins.kotlin.serialization)
 }
 
-import java.util.Properties
+// Copy fdroid release APKs to build/outputs/apk/release/ with legacy un-flavored
+// filenames (blockadstv-*-release*.apk) so F-Droid AutoUpdateMode and GitHub Release
+// deploy.yml continue to work without requiring changes in fdroiddata.
+val copyFdroidReleaseApks = tasks.register<Copy>("copyFdroidReleaseApks") {
+    from(layout.buildDirectory.dir("outputs/apk/fdroid/release")) {
+        include("*.apk")
+        rename { it.replace("blockadstv-fdroid-", "blockadstv-") }
+    }
+    into(layout.buildDirectory.dir("outputs/apk/release"))
+}
+
+tasks.matching { it.name == "assembleFdroidRelease" || it.name == "packageFdroidRelease" }.configureEach {
+    finalizedBy(copyFdroidReleaseApks)
+}
 
 android {
     namespace = "app.pwhs.blockadstv"
     compileSdk {
-        version = release(36)
+        version = release(37) {
+            minorApiLevel = 1
+        }
     }
 
     defaultConfig {
-        applicationId = "app.pwhs.blockadstv"
+        applicationId = "app.pwhs.blockads"
         minSdk = 24
         targetSdk = 36
-        versionCode = 50
-        versionName = "6.5.1"
+        versionCode = 2019
+        versionName = "7.3.0-beta.7"
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("fdroid") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "IS_STORE", "false")
+            buildConfigField("String", "UPDATE_MODE", "\"none\"")
+            buildConfigField("Long", "BUILD_TIME_MS", "0L")
+        }
+        create("store") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "IS_STORE", "true")
+            buildConfigField("String", "UPDATE_MODE", "\"play\"")
+            buildConfigField("Long", "BUILD_TIME_MS", "0L")
+        }
+        create("github") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "IS_STORE", "false")
+            buildConfigField("String", "UPDATE_MODE", "\"github\"")
+            val gitCommitEpochSec = providers.exec {
+                commandLine("git", "log", "-1", "--format=%ct")
+                isIgnoreExitValue = true
+            }.standardOutput.asText.map { it.trim().toLongOrNull() ?: 0L }
+            val buildTimeMs = providers.environmentVariable("SOURCE_DATE_EPOCH")
+                .map { it.trim().toLong() * 1000L }
+                .orElse(gitCommitEpochSec.map { it * 1000L })
+                .get()
+            buildConfigField("Long", "BUILD_TIME_MS", "${buildTimeMs}L")
+        }
     }
 
     // Load signing config from key.properties (CI/CD)
@@ -61,6 +108,22 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    sourceSets {
+        getByName("fdroid").assets.directories += "${rootProject.projectDir}/app/src/fdroid/assets"
+        getByName("github").assets.directories += "${rootProject.projectDir}/app/src/fdroid/assets"
+    }
+
+    val isBuildingBundle = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+
+    splits {
+        abi {
+            isEnable = !isBuildingBundle
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            isUniversalApk = true
+        }
     }
 }
 
@@ -115,6 +178,7 @@ dependencies {
 
     // TV Material
     implementation(libs.androidx.tv.material)
+    implementation(libs.accompanist.drawablepainter)
 
     // Lifecycle
     implementation(libs.androidx.lifecycle.runtime.ktx)
@@ -138,12 +202,32 @@ dependencies {
 
     // Ktor HTTP client
     implementation(libs.ktor.client.core)
-    implementation(libs.ktor.client.cio)
+    implementation(libs.ktor.client.okhttp)
 
     // Logging
     implementation(libs.timber)
 
+    // Kotlin Serialization
+    implementation(libs.kotlinx.serialization.json)
+
+    // libsu — root shell access for iptables mode
+    implementation(libs.core)
+    implementation(libs.service)
+
+    // Google Play In-App Update (store flavor only)
+    "storeImplementation"(libs.play.app.update)
+    "storeImplementation"(libs.play.app.update.ktx)
+
+    // Align concurrent-futures with Compose ui-test-junit4 (1.13.0) so AGP androidTest
+    // classpath locking does not conflict with transitive 1.1.0 from profileinstaller.
+    constraints {
+        implementation("androidx.concurrent:concurrent-futures:1.2.0")
+    }
+
     // Testing
+    testImplementation(libs.junit)
+    testImplementation(libs.mockk)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)

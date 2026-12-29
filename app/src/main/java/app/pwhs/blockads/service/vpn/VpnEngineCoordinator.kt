@@ -1,7 +1,6 @@
 package app.pwhs.blockads.service.vpn
 
 import android.content.Context
-import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.os.ParcelFileDescriptor
 import app.pwhs.blockads.data.dao.FirewallRuleDao
@@ -10,13 +9,18 @@ import app.pwhs.blockads.data.entities.DnsProtocol
 import app.pwhs.blockads.data.repository.FilterListRepository
 import app.pwhs.blockads.service.FirewallManager
 import app.pwhs.blockads.service.GoTunnelAdapter
-import app.pwhs.blockads.service.TrustedNetworkManager
+import app.pwhs.blockads.service.tailscale.TailscaleSessionCoordinator
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
@@ -41,6 +45,16 @@ class VpnEngineCoordinator(
     private val filterRepo: FilterListRepository,
     private val firewallRuleDao: FirewallRuleDao
 ) {
+    private val dnsResolver = UpstreamDnsResolver(context, appPrefs)
+    private val tailscaleCoordinator = TailscaleSessionCoordinator(context, appPrefs)
+    private var filterWatcherJob: Job? = null
+    private var langWatcherJob: Job? = null
+
+    fun startTailscaleBackgroundMonitor(goTunnelAdapter: GoTunnelAdapter) =
+        tailscaleCoordinator.startMonitor(goTunnelAdapter)
+
+    fun stopTailscaleMonitor() =
+        tailscaleCoordinator.stopMonitor()
 
     suspend fun prepareStartupConfig(): StartupConfig {
         filterRepo.loadWhitelist()
@@ -65,8 +79,7 @@ class VpnEngineCoordinator(
 
             val firewallEnabled = d9.await()
             val fwManager = if (firewallEnabled) {
-                FirewallManager(context, firewallRuleDao).also {
-                    it.loadRules()
+                FirewallManager.create(context, firewallRuleDao, appPrefs).also {
                     Timber.d("Firewall enabled, rules loaded")
                 }
             } else {
@@ -91,26 +104,14 @@ class VpnEngineCoordinator(
     }
 
     suspend fun configureEngine(goTunnelAdapter: GoTunnelAdapter, config: StartupConfig) {
-        var finalUpstreamDns = config.upstreamDns
-        var finalFallbackDns = config.fallbackDns
-        var finalDnsProtocol = config.dnsProtocol.name
-
-        val onTrustedWithSystemDns = isTrustedNetworkWithSystemDns()
-        if (config.dnsProviderId == "system" || onTrustedWithSystemDns) {
-            val systemDnsList = getSystemDnsServers(context)
-            val (primary, fallback) = resolveSystemDnsPair(systemDnsList, config.fallbackDns)
-            finalUpstreamDns = primary
-            finalFallbackDns = fallback
-            Timber.d("System DNS resolved to primary: $finalUpstreamDns, fallback: $finalFallbackDns (onTrusted=$onTrustedWithSystemDns)")
-            finalDnsProtocol = "PLAIN"
-        }
-
-        goTunnelAdapter.configureDns(
-            protocol = finalDnsProtocol,
-            primary = finalUpstreamDns,
-            fallback = finalFallbackDns,
+        dnsResolver.resolveAndConfigureDns(
+            goTunnelAdapter = goTunnelAdapter,
+            upstreamDns = config.upstreamDns,
+            fallbackDns = config.fallbackDns,
+            dnsProtocol = config.dnsProtocol.name,
             dohUrl = config.dohUrl,
-            odohRelayUrl = config.odohRelayUrl
+            odohRelayUrl = config.odohRelayUrl,
+            dnsProviderId = config.dnsProviderId,
         )
         goTunnelAdapter.setBlockResponseType(config.dnsResponseType)
         goTunnelAdapter.configureSafeSearch(config.safeSearchEnabled, config.youtubeRestrictedMode)
@@ -118,48 +119,21 @@ class VpnEngineCoordinator(
         val splitDnsZones = appPrefs.splitDnsZones.first()
         goTunnelAdapter.setSplitDNSZones(splitDnsZones)
 
+        val useWgDns = appPrefs.getUseWireGuardDnsSnapshot()
+        goTunnelAdapter.setUseWireGuardDns(useWgDns)
+
         val preferredIPType = appPrefs.preferredIPType.first()
         goTunnelAdapter.setPreferredIPType(preferredIPType)
+
+        val appLang = appPrefs.appLanguage.first()
+        app.pwhs.blockads.utils.LocaleHelper.syncLocalAssetLanguage(context, appLang)
     }
 
-    suspend fun isTrustedNetworkWithSystemDns(): Boolean {
-        if (!appPrefs.getUseSystemDnsOnTrustedEnabledSnapshot()) return false
-        val ssid = TrustedNetworkManager.currentSsid(context) ?: return false
-        val trusted = appPrefs.getTrustedSsidsSnapshot()
-        return ssid in trusted
-    }
+    suspend fun isTrustedNetworkWithSystemDns(): Boolean =
+        dnsResolver.isTrustedNetworkWithSystemDns()
 
-    suspend fun reloadDns(goTunnelAdapter: GoTunnelAdapter) {
-        val providerId = appPrefs.dnsProviderId.first()
-        val onTrustedWithSystemDns = isTrustedNetworkWithSystemDns()
-        val configuredFallback = appPrefs.fallbackDns.first()
-        val dohUrl = appPrefs.dohUrl.first()
-        val odohRelayUrl = appPrefs.odohRelayUrl.first()
-
-        if (providerId == "system" || onTrustedWithSystemDns) {
-            val systemDnsList = getSystemDnsServers(context)
-            val (primary, fallback) = resolveSystemDnsPair(systemDnsList, configuredFallback)
-            Timber.d("Reloading DNS -> System DNS (primary: $primary, fallback: $fallback, onTrusted=$onTrustedWithSystemDns)")
-            goTunnelAdapter.configureDns(
-                protocol = "PLAIN",
-                primary = primary,
-                fallback = fallback,
-                dohUrl = dohUrl,
-                odohRelayUrl = odohRelayUrl
-            )
-        } else {
-            val upstreamDns = appPrefs.upstreamDns.first()
-            val dnsProtocol = appPrefs.dnsProtocol.first().name
-            Timber.d("Reloading DNS -> Configured DNS ($dnsProtocol, primary: $upstreamDns, fallback: $configuredFallback)")
-            goTunnelAdapter.configureDns(
-                protocol = dnsProtocol,
-                primary = upstreamDns,
-                fallback = configuredFallback,
-                dohUrl = dohUrl,
-                odohRelayUrl = odohRelayUrl
-            )
-        }
-    }
+    suspend fun reloadDns(goTunnelAdapter: GoTunnelAdapter) =
+        dnsResolver.resolveAndConfigureDns(goTunnelAdapter)
 
     suspend fun startTunnel(
         goTunnelAdapter: GoTunnelAdapter,
@@ -191,17 +165,37 @@ class VpnEngineCoordinator(
         }
         val activeProxy = if (isSs) appPrefs.getActiveProxyProfileSnapshot() else null
         val proxyProtocol = activeProxy?.protocol?.value ?: ""
-        val proxyConfigJson = activeProxy?.toEngineJson() ?: ""
+        val proxyConfigJson = activeProxy?.resolveServer()?.toEngineJson() ?: ""
         val ssConfigJson = if (isSs && activeProxy == null) {
             appPrefs.getSsProfileSnapshot()?.toJson() ?: ""
         } else {
             ""
         }
 
-        val selectedBrowsers = appPrefs.getSelectedBrowsersSnapshot()
-        val filterHttp3 = if (httpsFilteringEnabled) true else appPrefs.getFilterHttp3Snapshot()
+        val selectedBrowsers = appPrefs.getSelectedBrowsersOrNullSnapshot()
+        val filterHttp3 = httpsFilteringEnabled && appPrefs.getFilterHttp3Snapshot()
         val blockDohBypass = appPrefs.getBlockDohBypassSnapshot()
         val blockWebRtc = appPrefs.getBlockWebRtcLeakSnapshot()
+        filterRepo.aiDomainShieldEnabled = runCatching {
+            appPrefs.getAiDomainShieldEnabledSnapshot()
+        }.getOrDefault(false)
+        filterRepo.aiDomainShieldThreshold = runCatching {
+            appPrefs.getAiDomainShieldThresholdSnapshot()
+        }.getOrDefault(app.pwhs.blockads.utils.AiDomainClassifier.DEFAULT_THRESHOLD)
+        val sniProxyRules = app.pwhs.blockads.data.model.SniProxyRuleCodec.fromJsonList(
+            appPrefs.getSniProxyRulesJsonSnapshot()
+        )
+        goTunnelAdapter.setSniProxyRules(
+            app.pwhs.blockads.data.model.SniProxyRuleCodec.toEngineJson(
+                sniProxyRules,
+                context.packageManager
+            )
+        )
+
+        val tailscaleEnabled = tailscaleCoordinator.configureIfEnabled(
+            goTunnelAdapter = goTunnelAdapter,
+            startSessionImmediately = false,
+        )
 
         goTunnelAdapter.start(
             vpnInterface = vpnInterface,
@@ -217,63 +211,37 @@ class VpnEngineCoordinator(
             blockWebRtc = blockWebRtc,
             socketProtector = socketProtector
         )
+
+        if (tailscaleEnabled) {
+            startTailscaleBackgroundMonitor(goTunnelAdapter)
+        }
     }
 
     suspend fun handleLinkPropertiesChanged(
         goTunnelAdapter: GoTunnelAdapter,
         linkProperties: LinkProperties?
-    ) {
-        val providerId = appPrefs.dnsProviderId.first()
-        val onTrustedWithSystemDns = isTrustedNetworkWithSystemDns()
-        if (providerId == "system" || onTrustedWithSystemDns) {
-            val newDns = linkProperties?.dnsServers?.mapNotNull { it.hostAddress }
-                ?.filter { it.isNotEmpty() } ?: emptyList()
-            val configuredFallback = appPrefs.fallbackDns.first()
-            val (primary, fallback) = resolveSystemDnsPair(newDns, configuredFallback)
-            Timber.d("Network LinkProperties changed, hot-reloading System DNS primary: $primary, fallback: $fallback")
-            val dohUrl = appPrefs.dohUrl.first()
-            val odohRelayUrl = appPrefs.odohRelayUrl.first()
-            goTunnelAdapter.configureDns(
-                protocol = "PLAIN",
-                primary = primary,
-                fallback = fallback,
-                dohUrl = dohUrl,
-                odohRelayUrl = odohRelayUrl
-            )
-        }
-    }
+    ) = dnsResolver.handleLinkPropertiesChanged(goTunnelAdapter, linkProperties)
 
     fun startFilterUpdateWatcher(scope: CoroutineScope, goTunnelAdapter: GoTunnelAdapter) {
-        scope.launch {
+        filterWatcherJob?.cancel()
+        filterWatcherJob = scope.launch {
             filterRepo.domainCountFlow.drop(1).collectLatest { count ->
-                Timber.d("Filter count changed to $count. Dynamically updating Native Go Tries.")
+                Timber.d("Filter count changed to $count. Dynamically updating Native Go Tries & Cosmetic rules.")
                 goTunnelAdapter.updateTries()
+                goTunnelAdapter.updateCosmeticRules()
+            }
+        }
+        langWatcherJob?.cancel()
+        langWatcherJob = scope.launch {
+            appPrefs.appLanguage.collectLatest { lang ->
+                app.pwhs.blockads.utils.LocaleHelper.syncLocalAssetLanguage(context, lang)
             }
         }
     }
 
-    private fun resolveSystemDnsPair(dnsList: List<String>, configuredFallback: String): Pair<String, String> {
-        if (dnsList.isEmpty()) {
-            return Pair("8.8.8.8", configuredFallback.ifEmpty { "1.1.1.1" })
-        }
-        val ipv4List = dnsList.filter { !it.contains(":") }
-        val ipv6List = dnsList.filter { it.contains(":") }
+    internal fun resolveSystemDnsPair(dnsList: List<String>, configuredFallback: String): Pair<String, String> =
+        dnsResolver.resolveSystemDnsPair(dnsList, configuredFallback)
 
-        // Prefer IPv4 as primary for stability when ISP doesn't prefer or support IPv6
-        val primary = ipv4List.firstOrNull() ?: dnsList.first()
-        val fallback = if (primary in ipv4List) {
-            ipv4List.getOrNull(1) ?: ipv6List.firstOrNull() ?: configuredFallback.ifEmpty { "1.1.1.1" }
-        } else {
-            ipv4List.firstOrNull() ?: dnsList.getOrNull(1) ?: configuredFallback.ifEmpty { "1.1.1.1" }
-        }
-        return Pair(primary, fallback)
-    }
-
-    private fun getSystemDnsServers(context: Context): List<String> {
-        val connectivityManager =
-            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val activeNetwork = connectivityManager?.activeNetwork ?: return emptyList()
-        val linkProperties = connectivityManager.getLinkProperties(activeNetwork) ?: return emptyList()
-        return linkProperties.dnsServers.mapNotNull { it.hostAddress }.filter { it.isNotEmpty() }
-    }
+    internal fun getSystemDnsServers(context: Context): List<String> =
+        dnsResolver.getSystemDnsServers(context)
 }

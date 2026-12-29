@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="firewall_prompt_toggle_title">Bei App-Verbindung fragen</string>
+    <string name="firewall_prompt_toggle_desc">Vor dem Zulassen des Netzwerkzugriffs für Apps ohne Regel fragen</string>
+    <string name="firewall_prompt_channel_name">Firewall-Abfragen</string>
+    <string name="firewall_prompt_channel_desc">Fragt, ob eine App auf das Internet zugreifen darf</string>
+    <string name="firewall_prompt_notification_title">%1$s möchte auf das Internet zugreifen</string>
+    <string name="firewall_prompt_notification_text">%1$s ist blockiert, bis Sie entscheiden</string>
+    <string name="firewall_prompt_action_allow">Zulassen</string>
+    <string name="firewall_prompt_action_block">Blockieren</string>
+    <string name="firewall_prompt_dialog_title">%1$s möchte auf das Internet zugreifen</string>
+    <string name="firewall_prompt_dialog_message">Der Netzwerkzugriff ist für diese App pausiert, bis Sie wählen.</string>
+    <string name="firewall_prompt_dialog_pending">%1$d weitere App(s) warten</string>
+    <string name="firewall_prompt_always_allow">Immer zulassen</string>
+    <string name="firewall_prompt_allow_once">Einmal zulassen</string>
+    <string name="firewall_prompt_dialog_multi_title">%1$d Apps möchten Internetzugriff</string>
+    <string name="firewall_prompt_later">Später</string>
+    <string name="firewall_prompt_pending_banner">%1$d App(s) warten auf Erlaubnis</string>
+    <string name="firewall_prompt_reopen">Prüfen</string>
+    <string name="firewall_settings_title">Firewall-Einstellungen</string>
+    <string name="firewall_settings_section_general">Allgemein</string>
+    <string name="firewall_settings_section_behavior">Standardverhalten</string>
+    <string name="firewall_settings_enable_desc">Internetzugang pro App über WLAN und mobile Daten steuern</string>
+    <string name="firewall_block_roaming">Bei Roaming blockieren</string>
+    <string name="firewall_network_roaming">Roaming</string>
+    <string name="firewall_block_lan">Lokales Netzwerk (LAN) blockieren</string>
+    <string name="firewall_network_lan">LAN</string>
+    <string name="firewall_schedule_preset_everyday">Jeden Tag</string>
+    <string name="firewall_schedule_preset_weekdays">Wochentags</string>
+    <string name="firewall_schedule_preset_weekends">Wochenenden</string>
+    <string name="firewall_config_tab_general">Allgemein</string>
+    <string name="firewall_block_new_apps_title">Neue Apps standardmäßig blockieren</string>
+    <string name="firewall_block_new_apps_desc">Internetzugang für neu installierte Apps automatisch blockieren</string>
+</resources>

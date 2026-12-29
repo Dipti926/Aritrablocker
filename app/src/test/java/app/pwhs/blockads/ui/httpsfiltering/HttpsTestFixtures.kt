@@ -13,6 +13,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import kotlinx.coroutines.flow.flowOf
 import org.koin.core.context.startKoin
 import org.koin.dsl.module
 import org.robolectric.Shadows.shadowOf
@@ -26,12 +27,13 @@ class HttpsTestFixtures(
     httpsEnabled: Boolean = false,
     filterHttp3: Boolean = true,
     routingMode: String = AppPreferences.ROUTING_MODE_DIRECT,
-    selectedBrowsers: Set<String> = emptySet(),
+    activeProxyType: String = AppPreferences.PROXY_TYPE_WIREGUARD,
+    selectedBrowsers: Set<String>? = null,
 ) {
     val app: Application = ApplicationProvider.getApplicationContext()
     val engine: Engine = mockk(relaxed = true)
     val prefs: AppPreferences = mockk(relaxed = true)
-    var savedBrowsers: Set<String> = selectedBrowsers
+    var savedBrowsers: Set<String>? = selectedBrowsers
 
     init {
         mockkStatic(Tunnel::class)
@@ -41,7 +43,12 @@ class HttpsTestFixtures(
         coEvery { prefs.getHttpsFilteringEnabledSnapshot() } returns httpsEnabled
         coEvery { prefs.getFilterHttp3Snapshot() } returns filterHttp3
         coEvery { prefs.getRoutingModeSnapshot() } returns routingMode
-        every { prefs.getSelectedBrowsersSnapshot() } answers { savedBrowsers }
+        every { prefs.routingMode } returns flowOf(routingMode)
+        coEvery { prefs.getActiveProxyTypeSnapshot() } returns activeProxyType
+        every { prefs.activeProxyType } returns flowOf(activeProxyType)
+        every { prefs.httpsFilteringEnabled } returns flowOf(httpsEnabled)
+        every { prefs.getSelectedBrowsersSnapshot() } answers { savedBrowsers ?: emptySet() }
+        every { prefs.getSelectedBrowsersOrNullSnapshot() } answers { savedBrowsers }
         coEvery { prefs.setSelectedBrowsers(any()) } answers { savedBrowsers = firstArg() }
         startKoin { modules(module { single { prefs } }) }
     }

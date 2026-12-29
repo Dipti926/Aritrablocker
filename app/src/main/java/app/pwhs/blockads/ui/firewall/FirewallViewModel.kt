@@ -9,7 +9,10 @@ import androidx.lifecycle.viewModelScope
 import app.pwhs.blockads.data.datastore.AppPreferences
 import app.pwhs.blockads.data.entities.FirewallRule
 import app.pwhs.blockads.data.dao.FirewallRuleDao
+import app.pwhs.blockads.service.FirewallPromptManager
 import app.pwhs.blockads.service.ServiceController
+import app.pwhs.blockads.utils.AnalyticsTracker
+import app.pwhs.blockads.utils.safeLabel
 import app.pwhs.blockads.ui.common.AppInfoData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -21,6 +24,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -28,11 +32,19 @@ import kotlinx.coroutines.withContext
 class FirewallViewModel(
     private val appPrefs: AppPreferences,
     private val firewallRuleDao: FirewallRuleDao,
+    private val promptManager: FirewallPromptManager,
     application: Application
 ) : AndroidViewModel(application) {
 
     val firewallEnabled: StateFlow<Boolean> = appPrefs.firewallEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val promptEnabled: StateFlow<Boolean> = appPrefs.firewallPromptEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val pendingPromptCount: StateFlow<Int> = promptManager.pendingPrompts
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val firewallRules: StateFlow<List<FirewallRule>> = firewallRuleDao.getAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -137,7 +149,7 @@ class FirewallViewModel(
                         val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                         AppInfoData(
                             packageName = appInfo.packageName,
-                            label = appInfo.loadLabel(pm).toString(),
+                            label = appInfo.safeLabel(pm),
                             icon = appInfo.loadIcon(pm),
                             isSystemApp = isSystem
                         )
@@ -169,23 +181,28 @@ class FirewallViewModel(
             is FirewallUiIntent.CloseAppConfig -> _configuringApp.value = null
             is FirewallUiIntent.SaveRule -> {
                 saveRule(intent.rule)
-                _configuringApp.value = null
+                if (intent.dismissSheet) {
+                    _configuringApp.value = null
+                }
             }
             is FirewallUiIntent.DeleteRule -> {
                 deleteRule(intent.packageName)
-                _configuringApp.value = null
+                if (intent.dismissSheet) {
+                    _configuringApp.value = null
+                }
             }
             is FirewallUiIntent.ToggleAllUserApps -> {
                 val userPackages = _installedApps.value.filter { !it.isSystemApp }
-                val allEnabled = userPackages.isNotEmpty() && userPackages.all { it.packageName in (uiState.value.rulesMap) }
+                val allEnabled = userPackages.isNotEmpty() && userPackages.all { uiState.value.isBlocked(it.packageName) }
                 if (allEnabled) disableAllUserApps() else enableAllUserApps()
             }
             is FirewallUiIntent.ToggleAllSystemApps -> {
                 val sysPackages = _installedApps.value.filter { it.isSystemApp }
-                val allEnabled = sysPackages.isNotEmpty() && sysPackages.all { it.packageName in (uiState.value.rulesMap) }
+                val allEnabled = sysPackages.isNotEmpty() && sysPackages.all { uiState.value.isBlocked(it.packageName) }
                 if (allEnabled) disableAllSystemApps() else enableAllSystemApps()
             }
             is FirewallUiIntent.RefreshApps -> refreshApps()
+            is FirewallUiIntent.ReopenPrompts -> promptManager.clearSnoozed()
         }
     }
 
@@ -196,6 +213,7 @@ class FirewallViewModel(
     fun setFirewallEnabled(enabled: Boolean) {
         viewModelScope.launch {
             appPrefs.setFirewallEnabled(enabled)
+            AnalyticsTracker.trackFeatureToggle(AnalyticsTracker.TrackedFeature.FIREWALL, enabled)
             ServiceController.requestRestart(getApplication<Application>().applicationContext)
         }
     }
@@ -203,12 +221,21 @@ class FirewallViewModel(
     fun toggleAppFirewall(packageName: String) {
         viewModelScope.launch {
             val existing = firewallRuleDao.getByPackageName(packageName)
-            if (existing != null) {
-                firewallRuleDao.deleteByPackageName(packageName)
-            } else {
-                firewallRuleDao.insert(
-                    FirewallRule(packageName = packageName)
-                )
+            when {
+                existing == null -> firewallRuleDao.insert(FirewallRule(packageName = packageName))
+                !existing.isEnabled || !existing.hasBlockingNetwork() -> {
+                    val noNetworkSelected = !existing.hasBlockingNetwork()
+                    firewallRuleDao.insert(
+                        existing.copy(
+                            isEnabled = true,
+                            blockWifi = existing.blockWifi || noNetworkSelected,
+                            blockMobileData = existing.blockMobileData || noNetworkSelected
+                        )
+                    )
+                }
+                // In prompt mode, unblocking is remembered as "allowed" so the app is not asked again
+                promptEnabled.value -> firewallRuleDao.insert(existing.copy(isEnabled = false))
+                else -> firewallRuleDao.deleteByPackageName(packageName)
             }
             ServiceController.requestRestart(getApplication<Application>().applicationContext)
         }
@@ -234,6 +261,7 @@ class FirewallViewModel(
                 .filter { !it.isSystemApp }
                 .map { FirewallRule(packageName = it.packageName) }
             firewallRuleDao.insertAll(userPackages)
+            blockExplicitlyAllowed(userPackages)
             ServiceController.requestRestart(getApplication<Application>().applicationContext)
         }
     }
@@ -254,6 +282,7 @@ class FirewallViewModel(
                 .filter { it.isSystemApp }
                 .map { FirewallRule(packageName = it.packageName) }
             firewallRuleDao.insertAll(systemPackages)
+            blockExplicitlyAllowed(systemPackages)
             ServiceController.requestRestart(getApplication<Application>().applicationContext)
         }
     }
@@ -266,5 +295,13 @@ class FirewallViewModel(
             firewallRuleDao.deleteByPackageNames(systemPackages)
             ServiceController.requestRestart(getApplication<Application>().applicationContext)
         }
+    }
+
+    // insertAll ignores existing rows, so remembered "allowed" rules must be flipped explicitly
+    private suspend fun blockExplicitlyAllowed(rules: List<FirewallRule>) {
+        val rulesMap = uiState.value.rulesMap
+        rules.mapNotNull { rulesMap[it.packageName] }
+            .filter { !it.isEnabled }
+            .forEach { firewallRuleDao.insert(it.copy(isEnabled = true)) }
     }
 }

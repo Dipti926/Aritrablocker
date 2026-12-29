@@ -3,7 +3,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.kotlin.serialization)
@@ -29,6 +28,21 @@ tasks.named("preBuild") {
     dependsOn(syncBrowserRules)
 }
 
+// Copy fdroid release APKs to build/outputs/apk/release/ with legacy un-flavored
+// filenames (app-*-release*.apk) so F-Droid AutoUpdateMode and GitHub Release
+// deploy.yml continue to work without requiring changes in fdroiddata.
+val copyFdroidReleaseApks = tasks.register<Copy>("copyFdroidReleaseApks") {
+    from(layout.buildDirectory.dir("outputs/apk/fdroid/release")) {
+        include("*.apk")
+        rename { it.replace("app-fdroid-", "app-") }
+    }
+    into(layout.buildDirectory.dir("outputs/apk/release"))
+}
+
+tasks.matching { it.name == "assembleFdroidRelease" || it.name == "packageFdroidRelease" }.configureEach {
+    finalizedBy(copyFdroidReleaseApks)
+}
+
 when (tunnelSource) {
     "local" -> tasks.named("preBuild") { dependsOn(":buildGoTunnel") }
     // "prebuilt" means the caller already produced the aar, so there is nothing
@@ -37,10 +51,14 @@ when (tunnelSource) {
     else -> tasks.named("preBuild") { dependsOn(":verifyTunnelAar") }
 }
 
+val isBuildingBundle = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+
 android {
     namespace = "app.pwhs.blockads"
     compileSdk {
-        version = release(36)
+        version = release(37) {
+            minorApiLevel = 1
+        }
     }
     ndkVersion = "26.1.10909125"
 
@@ -48,8 +66,8 @@ android {
         applicationId = "app.pwhs.blockads"
         minSdk = 24
         targetSdk = 36
-        versionCode = 56
-        versionName = "7.0.0"
+        versionCode = 78
+        versionName = "7.3.0-beta.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -59,10 +77,28 @@ android {
         create("fdroid") {
             dimension = "distribution"
             buildConfigField("Boolean", "IS_STORE", "false")
+            buildConfigField("String", "UPDATE_MODE", "\"none\"")
+            buildConfigField("Long", "BUILD_TIME_MS", "0L")
         }
         create("store") {
             dimension = "distribution"
             buildConfigField("Boolean", "IS_STORE", "true")
+            buildConfigField("String", "UPDATE_MODE", "\"play\"")
+            buildConfigField("Long", "BUILD_TIME_MS", "0L")
+        }
+        create("github") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "IS_STORE", "false")
+            buildConfigField("String", "UPDATE_MODE", "\"github\"")
+            val gitCommitEpochSec = providers.exec {
+                commandLine("git", "log", "-1", "--format=%ct")
+                isIgnoreExitValue = true
+            }.standardOutput.asText.map { it.trim().toLongOrNull() ?: 0L }
+            val buildTimeMs = providers.environmentVariable("SOURCE_DATE_EPOCH")
+                .map { it.trim().toLong() * 1000L }
+                .orElse(gitCommitEpochSec.map { it * 1000L })
+                .get()
+            buildConfigField("Long", "BUILD_TIME_MS", "${buildTimeMs}L")
         }
     }
 
@@ -110,12 +146,14 @@ android {
 
     sourceSets {
         // MigrationTestHelper reads exported schemas as assets.
-        getByName("androidTest").assets.srcDir("$projectDir/schemas")
+        getByName("androidTest").assets.directories += "$projectDir/schemas"
+        getByName("github").assets.directories += "$projectDir/src/fdroid/assets"
     }
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
+            it.maxHeapSize = "2048m"
             // Robolectric's SDK 36 runtime pokes FileDescriptor internals.
             it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED")
             // Robolectric's SDK 36 runtime needs Java 21; the build itself stays on the CI JDK.
@@ -150,6 +188,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += listOf("txt", "bin")
+    }
+
     dependenciesInfo {
         // Disables dependency metadata when building APKs.
         includeInApk = false
@@ -157,7 +199,6 @@ android {
         includeInBundle = false
     }
 
-    val isBuildingBundle = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
     splits {
         abi {
             isEnable = !isBuildingBundle
@@ -173,10 +214,6 @@ android {
             // across different CI environments (F-Droid vs GitHub Actions).
             keepDebugSymbols.add("**/libdatastore_shared_counter.so")
             keepDebugSymbols.add("**/libgojni.so")
-        }
-
-        resources {
-            excludes += "**/sentry-debug-meta.properties"
         }
     }
 }
@@ -194,6 +231,8 @@ ksp {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(project(":protonvpn"))
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
@@ -215,7 +254,7 @@ dependencies {
 
     // Ktor HTTP Client
     implementation(libs.ktor.client.core)
-    implementation(libs.ktor.client.cio)
+    implementation(libs.ktor.client.okhttp)
     implementation(libs.ktor.client.logging)
     implementation(libs.ktor.client.websockets)
     
@@ -262,6 +301,10 @@ dependencies {
     implementation(libs.androidx.navigation3.runtime)
     implementation(libs.sentry.android)
 
+    // Google Play In-App Update (store flavor only)
+    "storeImplementation"(libs.play.app.update)
+    "storeImplementation"(libs.play.app.update.ktx)
+
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
@@ -292,6 +335,7 @@ kover {
         createVariant("unit") {
             add("fdroidDebug")
             add("storeDebug")
+            add("githubDebug")
         }
     }
     reports {
@@ -304,18 +348,33 @@ kover {
     }
 }
 
+val sentryPropsFile = rootProject.file("sentry.properties")
+val hasSentryAuthToken = !System.getenv("SENTRY_AUTH_TOKEN").isNullOrBlank() || (
+    sentryPropsFile.exists() && runCatching {
+        Properties().apply { load(sentryPropsFile.inputStream()) }
+            .getProperty("auth.token")
+            ?.isNotBlank() == true
+    }.getOrDefault(false)
+)
+
 sentry {
-    // Disable Proguard mapping entirely — prevents sentry-debug-meta.properties
-    // from being generated (contains random UUID that breaks reproducible builds)
-    includeProguardMapping = false
-    includeSourceContext = false
-    autoUploadProguardMapping = false
-    autoUploadSourceContext = false
+    org.set("nqm")
+    projectName.set("android")
 
-    // Disable instrumentation that causes manifest/UUID changes
-    tracingInstrumentation { enabled = false }
-    autoInstallation { enabled = false }
+    // Keep F-Droid / IzzyOnDroid builds 100% reproducible (no sentry-debug-meta.properties UUID
+    // or remote upload). Only storeRelease and githubRelease upload ProGuard mappings & source context.
+    ignoredFlavors.set(setOf("fdroid"))
+    ignoredBuildTypes.set(setOf("debug"))
 
-    // Disable telemetry and dependency reporting that cause non-deterministic builds
-    includeDependenciesReport = false
+    includeProguardMapping.set(true)
+    includeSourceContext.set(true)
+    includeNativeSources.set(true)
+    autoUploadProguardMapping.set(hasSentryAuthToken)
+    autoUploadSourceContext.set(hasSentryAuthToken)
+    uploadNativeSymbols.set(hasSentryAuthToken)
+
+    // Keep instrumentation and telemetry disabled for clean, predictable builds.
+    tracingInstrumentation { enabled.set(false) }
+    autoInstallation { enabled.set(false) }
+    includeDependenciesReport.set(false)
 }
